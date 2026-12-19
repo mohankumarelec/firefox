@@ -449,6 +449,12 @@ nsAppShellService::CreateWindowlessBrowser(bool aIsChrome, uint32_t aChromeMask,
   nsCOMPtr<nsIDocShell> docshell = do_GetInterface(result);
   docshell->SetInvisible(true);
 
+#ifdef __EMSCRIPTEN__
+  if (!aIsChrome) {
+    browsingContext->InitSessionHistory();
+  }
+#endif
+
   result.forget(aResult);
   return NS_OK;
 }
