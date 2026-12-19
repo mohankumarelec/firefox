@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent browser</title>
+<style>
+  body { margin: 0; overflow: hidden; }
+  #status { position: absolute; z-index: 1; margin: 1rem; font: 1rem system-ui; }
+  #screen { display: block; }
+</style>
+<p id="status" role="status">Starting browser…</p>
+<canvas id="screen" tabindex="0" aria-label="Browser viewport"></canvas>
+<script type="module" src="./agent.js"></script>
+</html>
