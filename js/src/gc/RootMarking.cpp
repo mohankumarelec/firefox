@@ -19,6 +19,7 @@
 #include "vm/Compartment.h"
 #include "vm/HelperThreadState.h"
 #include "vm/JSContext.h"
+#include "wasm/WasmFeatures.h"
 
 using namespace js;
 using namespace js::gc;
@@ -29,6 +30,16 @@ using JS::AutoGCRooter;
 using JS::SliceBudget;
 
 using RootEntry = RootedValueMap::Entry;
+
+#ifdef __EMSCRIPTEN__
+// The JS->wasm JIT (Mode VS, WasmJS.cpp) keeps live Values in C++ buffers
+// (gWJFrameMem/gWJScratch/gWJHelp*) written by JIT code without store-buffer
+// post-barriers. WJTraceRoots traces them; it is registered as an extra GC roots
+// tracer, but those run only on MAJOR GC. Call it on MINOR GC too so nursery
+// objects held in a Mode VS frame across a safepoint are forwarded (otherwise
+// they go stale on tenuring -> heap corruption).
+extern "C" void WJTraceRoots(JSTracer* trc, void* data);
+#endif
 
 template <typename Base, typename T>
 inline void TypedRootedGCThingBase<Base, T>::trace(JSTracer* trc,
@@ -237,6 +248,19 @@ void js::gc::GCRuntime::traceRuntimeForMajorGC(JSTracer* trc,
   }
 
   traceRuntimeCommon(trc, MarkRuntime);
+
+#ifdef __EMSCRIPTEN__
+  // The wasm-JIT's cached GC pointers (gWJPropShape/Off shape-cache, gWJShapePool,
+  // gWJNameHolder/Shape, gWJConstPool, gWJScratch, gWJCallRoots) must be traced on
+  // MAJOR GC too -- not just minor. This same function is also the compaction
+  // pointer-UPDATE pass (Compacting.cpp updateRuntimePointersToRelocatedCells), so
+  // tracing here both keeps the cached shapes live during major-GC marking AND
+  // relocates them when a compacting GC moves shapes. Without this, a compaction
+  // left gWJPropShape pointing at moved/dead shapes -> a new shape at the old
+  // address falsely matched the IC -> wrong slot loaded (raytrace "Scene rendered
+  // incorrectly" after enough allocation triggered a compacting GC).
+  WJTraceRoots(trc, nullptr);
+#endif
 }
 
 void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,
@@ -253,6 +277,10 @@ void js::gc::GCRuntime::traceRuntimeForMinorGC(JSTracer* trc,
   gcstats::AutoPhase ap(stats(), gcstats::PhaseKind::MARK_ROOTS);
 
   traceRuntimeCommon(trc, TraceRuntime);
+
+#ifdef __EMSCRIPTEN__
+  WJTraceRoots(trc, nullptr);
+#endif
 }
 
 void js::TraceRuntime(JSTracer* trc) {
@@ -365,6 +393,19 @@ void js::gc::GCRuntime::traceRuntimeCommon(JSTracer* trc,
       traceEmbeddingGrayRoots(trc);
     }
   }
+#if defined(__EMSCRIPTEN__)
+  else if (js::wasm::UseInterp()) {
+    // The in-process wasm interpreter (GECKO_WASM_INTERP) holds JS GC pointers
+    // (import functions, instance/table/global objects, ref cells) in plain
+    // C++ storage WITHOUT post-write barriers, so they are not in the store
+    // buffer. When it is active, also trace the embedding black roots during a
+    // minor GC so those pointers are tenured/updated; otherwise a nursery
+    // collection moves the referents and leaves the interpreter's pointers
+    // dangling (observed as "function signature mismatch"/UAF traps mid-call).
+    // Gated on UseInterp() so default (passthrough) builds are unaffected.
+    traceEmbeddingBlackRoots(trc);
+  }
+#endif
 
   traceKeptObjects(trc);
 }

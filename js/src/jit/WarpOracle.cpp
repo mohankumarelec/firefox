@@ -43,6 +43,15 @@ using namespace js::jit;
 
 using mozilla::Maybe;
 
+namespace js {
+namespace wasm {
+// Set by the WasmJit deopt-storm valve before a de-speculation recompile (see
+// maybeInlineIC): skip transpiling Int32 arith/element ICs so WarpBuilder emits
+// the generic no-deopt cache instead of typed-Int32 ops that deopt on doubles.
+extern bool gWJForceNumberArith;
+}  // namespace wasm
+}  // namespace js
+
 // WarpScriptOracle creates a WarpScriptSnapshot for a single JSScript. Note
 // that a single WarpOracle can use multiple WarpScriptOracles when scripts are
 // inlined.
@@ -1003,6 +1012,29 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
     return Ok();
   }
 
+  // De-speculation (Ion-style "recompile with relaxed types"). For a function
+  // that deopt-stormed on a wrongly-speculated Int32 type (navier's float arrays
+  // warm up all-zero -> Warp speculates Int32 arith/element loads -> every
+  // steady-state double deopts the WHOLE function to PBL), skip transpiling the
+  // numeric/element ICs so WarpBuilder emits the generic NO-DEOPT cache
+  // (MBinaryCache / MUnaryCache / Ion GetElem IC). The deopt-driven recompile
+  // sets gWJForceNumberArith; GECKO_WJ_NUMARITH forces it always (A/B).
+  {
+    static int numArithEnv = getenv("GECKO_WJ_NUMARITH") ? 1 : 0;
+    if (numArithEnv || js::wasm::gWJForceNumberArith) {
+      switch (loc.getOp()) {
+        case JSOp::Add: case JSOp::Sub: case JSOp::Mul: case JSOp::Div:
+        case JSOp::Mod: case JSOp::Pow: case JSOp::BitOr: case JSOp::BitXor:
+        case JSOp::BitAnd: case JSOp::Lsh: case JSOp::Rsh: case JSOp::Ursh:
+        case JSOp::Neg: case JSOp::Pos: case JSOp::Inc: case JSOp::Dec:
+        case JSOp::BitNot:
+          return Ok();  // no snapshot -> WarpBuilder emits the no-deopt cache
+        default:
+          break;
+      }
+    }
+  }
+
   ICFallbackStub* fallbackStub;
   const ICEntry& entry = getICEntryAndFallback(loc, &fallbackStub);
 
@@ -1029,14 +1061,37 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
             fallbackStub->enteredCount(), CodeName(loc.getOp()),
             script_->filename(), line, column.oneOriginValue());
 
+    if (getenv("GECKO_WJ_COLDDIAG2")) {
+      fprintf(stderr, "[wj-cold2] %s:%u op=%s depth=%u scriptWarmup=%u fbEntered=%u\n",
+              script_->filename() ? script_->filename() : "?",
+              unsigned(script_->lineno()), CodeName(loc.getOp()),
+              unsigned(icScript_->depth()),
+              unsigned(script_->jitScript()->warmUpCount()),
+              unsigned(fallbackStub->enteredCount()));
+    }
     // If the fallback stub was used but there's no optimized stub, use an IC.
     if (fallbackStub->enteredCount() != 0) {
       return Ok();
     }
 
-    // Cold IC. Bailout to collect information.
-    if (!AddOpSnapshot<WarpBailout>(alloc_, snapshots, offset)) {
-      return abort(AbortReason::Alloc);
+    // Cold IC (no optimized stub AND the fallback was never entered). In stock
+    // SpiderMonkey this bails to Baseline so it can collect type information and
+    // attach a stub for the next Ion compile. Under the portable baseline
+    // interpreter there is NO Baseline tier and PBL's inline fast paths bypass
+    // the IC fallback entirely, so enteredCount stays 0 forever -- the bailout
+    // never leads to re-specialization, it just permanently strands the function
+    // (or the cold block) in the slow interpreter. That is the opposite of what
+    // we want ("almost never engage PBL"). Instead, emit a GENERIC inline IC
+    // (exactly what the enteredCount != 0 case below does): the op runs in JIT
+    // via its generic CacheIR path, correct for any runtime type. This mirrors
+    // Ion emitting a generic MGetPropertyCache/MCall/MBinaryCache when it has no
+    // specialized type info, rather than refusing to compile. GECKO_WJ_COLDBAIL
+    // restores the stock bail-to-collect behavior for A/B debugging.
+    static int coldBail = getenv("GECKO_WJ_COLDBAIL") ? 1 : 0;
+    if (coldBail) {
+      if (!AddOpSnapshot<WarpBailout>(alloc_, snapshots, offset)) {
+        return abort(AbortReason::Alloc);
+      }
     }
     return Ok();
   }
@@ -1070,6 +1125,23 @@ AbortReasonOr<Ok> WarpScriptOracle::maybeInlineIC(WarpOpSnapshotList& snapshots,
     if (next->enteredCount() != 0) {
       firstStubHandlesAllCases = false;
       break;
+    }
+  }
+
+  if (const char* tl = getenv("GECKO_WJ_ICDBG")) {
+    if (script_->lineno() == uint32_t(atoi(tl))) {
+      unsigned nstubs = 0;
+      for (ICStub* s = entry.firstStub(); s && s != fallbackStub;
+           s = s->maybeNext())
+        nstubs++;
+      fprintf(stderr,
+              "[wj-icdbg] %s:%u op=%s nstubs=%u firstHandlesAll=%d "
+              "fbEntered=%u fbFailures=%d firstEntered=%u\n",
+              script_->filename() ? script_->filename() : "?",
+              unsigned(script_->lineno()), CodeName(loc.getOp()), nstubs,
+              firstStubHandlesAllCases, unsigned(fallbackStub->enteredCount()),
+              fallbackStub->state().hasFailures(),
+              unsigned(stub->enteredCount()));
     }
   }
 
@@ -1347,7 +1419,10 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
   // We can speculatively inline scripts while they're in blinterp,
   // but by the time we actually Ion-compile the outer script, the
   // callee should have at least reached baseline.
-  if (!targetScript->hasBaselineScript()) {
+  // Under JS_CODEGEN_NONE (the JS->wasm JIT) there is no baseline JIT -- the
+  // portable baseline interpreter populates the ICScript instead -- so this
+  // check would block all inlining. Bypass it for our path.
+  if (!targetScript->hasBaselineScript() && !getenv("GECKO_WJ_COLDCALL")) {
     return false;
   }
 
@@ -1357,9 +1432,13 @@ AbortReasonOr<bool> WarpScriptOracle::maybeInlineCall(
                                      TrialInliningState::MonomorphicInlined);
 
   ICScript* icScript = nullptr;
-  if (isTrialInlined) {
+  if (isTrialInlined && !getenv("GECKO_WJ_COLDCALL")) {
     icScript = inlineData->icScript;
   } else {
+    // Under the JS->wasm JIT (PBL): the trial-inlined ICScript is never executed
+    // (PBL only runs the standalone callee), so its ICs are cold and the inlined
+    // body would bail. Use the callee's warm standalone ICScript instead -- same
+    // structure (the inline one is a clone of it), but populated.
     JitScript* jitScript = targetScript->jitScript();
     icScript = jitScript->icScript();
   }

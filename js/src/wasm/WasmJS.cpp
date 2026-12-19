@@ -17,19 +17,42 @@
 #include "wasm/WasmJS.h"
 
 #include "mozilla/Maybe.h"
+#include "mozilla/TimeStamp.h"  // JS->wasm JIT deopt logging (GECKO_DEBUG_JIT)
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>     // JS->wasm JIT (Ion front-end) recursive inliner
+#include <unordered_map>  // JS->wasm JIT script cache
+#include <unordered_set>  // JS->wasm JIT (Ion front-end) loop-head set
+#include <vector>         // JS->wasm JIT basic-block analysis
 
 #include "jsapi.h"
 
+#include "js/GCAPI.h"                  // JS_AddFinalizeCallback (JS->wasm JIT GC safety)
+#include "js/Conversions.h"            // JS::ToObject/ToNumber (Mode VS helper)
+#include "js/TracingAPI.h"             // JS::TraceRoot/JSTracer (Mode VS GC roots)
+#include "js/CallAndConstruct.h"       // JS::Call (Mode VS generic call helper)
 #include "ds/IdValuePair.h"            // js::IdValuePair
 #include "frontend/FrontendContext.h"  // AutoReportFrontendContext
 #include "gc/GCContext.h"
 #include "jit/AtomicOperations.h"
+#include "jit/CompileInfo.h"          // ION-REWRITE: bytecode->MIR front-end + OptimizeMIR reuse
 #include "jit/FlushICache.h"
+#include "jit/Ion.h"                  // ION-REWRITE: OptimizeMIR
+#include "jit/IonOptimizationLevels.h"  // ION-REWRITE: IonOptimizations / OptimizationLevel::Wasm
 #include "jit/JitContext.h"
 #include "jit/JitOptions.h"
+#include "jit/JitScript.h"  // PHASE F: pre-create JitScript at compile for deopt-resume
+#include "jit/BaselineIC.h"      // ION-REWRITE: read Baseline ICs (decoupled oracle)
+#include "jit/CacheIR.h"         // ION-REWRITE: CacheOp / CacheIROpInfos
+#include "jit/CacheIRReader.h"   // ION-REWRITE: iterate CacheIR ops
+#include "jit/CacheIRCompiler.h"  // ION-REWRITE: CacheIRStubInfo stub-field access
+#include "jit/MIR-wasm.h"             // ION-REWRITE: MWasm* nodes
+#include "jit/MIR.h"                  // ION-REWRITE: MConstant/MAdd/MUnreachable/...
+#include "jit/MIRGenerator.h"         // ION-REWRITE: MIRGenerator
+#include "jit/MIRGraph.h"             // ION-REWRITE: MIRGraph/MBasicBlock
+#include "jit/DominatorTree.h"        // ION-REWRITE: BuildDominatorTree (validate)
+#include "jit/IonAnalysis.h"          // ION-REWRITE: RenumberBlocks (validate)
 #include "jit/Simulator.h"
 #include "js/ColumnNumber.h"  // JS::ColumnNumberOneOrigin
 #include "js/ForOfIterator.h"
@@ -43,14 +66,24 @@
 #include "util/Text.h"
 #include "vm/ErrorObject.h"
 #include "vm/FunctionFlags.h"      // js::FunctionFlags
+#include "vm/EnvironmentObject.h"  // GlobalLexicalEnvironmentObject (Mode VS GetGName)
 #include "vm/GlobalObject.h"       // js::GlobalObject
 #include "vm/HelperThreadState.h"  // js::PromiseHelperTask
+#include "vm/EqualityOperations.h"  // JS->wasm JIT Mode VS helper (Eq/StrictEq)
 #include "vm/Interpreter.h"
 #include "vm/JSFunction.h"
+#include "vm/JSScript.h"       // JSScript (JS->wasm JIT)
+#include "vm/BytecodeUtil.h"   // JSOp, GET_*, GetBytecodeLength (JS->wasm JIT)
+#include "vm/ArrayObject.h"    // ArrayObject (JS->wasm JIT dense element IC)
+#include "vm/ConstantCompareOperand.h"  // StrictConstantEq/Ne operand (JS->wasm JIT)
+#include "vm/TypeofEqOperand.h"          // TypeofEq operand (JS->wasm JIT)
+#include "vm/NativeObject.h"   // NativeObject::lookupPure (JS->wasm JIT prop IC)
+#include "vm/PropertyInfo.h"   // PropertyInfo (JS->wasm JIT prop IC)
 #include "vm/PlainObject.h"    // js::PlainObject
 #include "vm/PromiseObject.h"  // js::PromiseObject
 #include "vm/SharedArrayObject.h"
 #include "vm/StringType.h"
+#include "vm/TypedArrayObject.h"  // TypedArrayObject (JS->wasm JIT typed-array element IC)
 #include "vm/Warnings.h"  // js::WarnNumberASCII
 #include "wasm/WasmBaselineCompile.h"
 #include "wasm/WasmBuiltinModule.h"
@@ -70,10 +103,24 @@
 
 #include "gc/GCContext-inl.h"
 #include "gc/StableCellHasher-inl.h"
+#include "gc/StoreBuffer-inl.h"  // inline StoreBuffer::putWholeCell for the OBJSET object-store barrier
+#include "gc/Nursery.h"          // REWRITE: inline nursery bump-allocation
+#include "gc/Heap.h"             // gc::Arena::thingSize / AllocKind / NurseryCellHeader
+#include "gc/Allocator.h"        // gc::GetGCObjectKind
+#include "jit/JitScript-inl.h"  // PHASE F: JSScript::ensureHasJitScript
+#include "vm/Realm-inl.h"       // PHASE F: js::AutoRealm for safe JitScript creation
 #include "vm/ArrayBufferObject-inl.h"
 #include "vm/JSObject-inl.h"
 #include "vm/NativeObject-inl.h"
 #include "wasm/WasmInstance-inl.h"
+
+#if defined(__EMSCRIPTEN__)
+#  include "builtin/AtomicsObject.h"  // atomics_wait_impl/notify_impl (interp futex -> JS Atomics waiter list)
+#  include "js/SharedArrayBuffer.h"  // JS::GetSharedArrayBufferData (interp shared memory)
+#  include "js/StructuredClone.h"    // JS_WriteBytes/JS_ReadBytes (interp cross-thread clone)
+#  include "js/WasmInterpClone.h"    // InterpCloneWrite/Read decls (must match defs below)
+#  include "wasm/WasmInterp.h"  // in-process interpreter (GECKO_WASM_INTERP)
+#endif
 
 /*
  * [SMDOC] WebAssembly code rules (evolving)
@@ -1915,6 +1962,85 @@ static bool GetBytecodeBufferOrSource(JSContext* cx, Handle<JSObject*> obj,
   return true;
 }
 
+#if defined(__EMSCRIPTEN__)
+// Host-passthrough wasm: bridge guest WebAssembly to the host engine (the JIT is
+// disabled here, so there is no in-process compiler). These resolve to the
+// wasm-host-bridge.js js-library at link time; wasmhost_invoke_import is defined
+// in this file and exported. Helpers are defined below, near WebAssembly_instantiate.
+extern "C" {
+int wasmhost_compile(const void* bytes, int len);
+int wasmhost_import_count(int handle);
+int wasmhost_import_kind(int handle, int index);
+int wasmhost_import_module(int handle, int index, char* buf, int buflen);
+int wasmhost_import_name(int handle, int index, char* buf, int buflen);
+int wasmhost_instantiate(int handle, const int* callbackIds, int importCount);
+int wasmhost_export_count(int handle);
+int wasmhost_export_kind(int handle, int index);
+int wasmhost_export_name(int handle, int index, char* buf, int buflen);
+int wasmhost_export_register_mem(int handle, int index);
+int wasmhost_mem_new(int initialPages, int maxPages, int shared);
+int wasmhost_table_new(int initial, int maxN, int isExternref);
+int wasmhost_global_new(double val, int kind, int mut);
+int wasmhost_mem_bytelength(int objId);
+int wasmhost_mem_is_shared(int objId);
+void wasmhost_obj_set_mirror(int objId, void* ptr, int len);
+double wasmhost_call(int handle, int index, const double* args, int argc);
+int wasmhost_guest_mem_objid();
+int wasmhost_guest_mem_shared();
+int wasmhost_jit_table();
+int wasmhost_jit_table_set(int handle, int idx);
+int wasmhost_export_register_obj(int handle, int index);
+int wasmhost_table_length(int objId);
+int wasmhost_table_grow(int objId, int delta);
+double wasmhost_table_call(int objId, int idx, const double* args, int argc);
+int wasmhost_table_set_null(int objId, int idx);
+int wasmhost_table_set_hostfn(int objId, int idx, int srcHandle, int srcIdx);
+double wasmhost_global_get(int objId);
+int wasmhost_global_set(int objId, double val);
+}
+
+// ===========================================================================
+// JS -> WebAssembly JIT.
+//
+// The JS->wasm-bytecode JIT lives in the WasmJit*.cpp modules (front-end:
+// WasmJitWarp.cpp; back-end: WasmJitBackend.cpp; runtime/host glue:
+// WasmJitRuntime.cpp). It exposes js::wasm::WasmJitObserveCall /
+// WasmJitRunCall and the extern "C" host entry points (wjhelp, WJTraceRoots,
+// wasmjit_invoke). The pre-rewrite hand-rolled implementation is preserved
+// verbatim in WasmJS.cpp.jitref for reference.
+// ===========================================================================
+
+static int HostCompileBytes(JSContext* cx, HandleObject bytesObj);
+static JSObject* HostMakeModuleObject(JSContext* cx, int handle);
+static int HostModuleHandle(JSContext* cx, HandleObject obj);
+static bool HostBindAndInstantiate(JSContext* cx, int handle,
+                                   HandleObject importObj);
+static JSObject* HostBuildInstanceObject(JSContext* cx, int handle);
+static int HostObjId(JSContext* cx, HandleObject obj);
+static JSObject* HostMakeMemoryWrapper(JSContext* cx, int objId, bool shared);
+static JSObject* HostMakeObjIdWrapper(JSContext* cx, int objId);
+static JSObject* HostMakeTableWrapper(JSContext* cx, int objId);
+static JSObject* HostMakeGlobalWrapper(JSContext* cx, int objId);
+
+// Extract a BufferSource arg and hand its bytes to the in-process interpreter's
+// compiler. Returns an interp module object or nullptr (+ reports).
+static JSObject* InterpCompileArg(JSContext* cx, HandleObject bytesObj) {
+  JSObject* unwrapped = CheckedUnwrapStatic(bytesObj);
+  SharedMem<uint8_t*> dataPointer;
+  size_t byteLength;
+  bool isShared;
+  if (!unwrapped ||
+      !IsBufferSource(cx, unwrapped, /*allowShared*/ true,
+                      /*allowResizable*/ true, &dataPointer, &byteLength,
+                      &isShared)) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_BUF_MOD_ARG);
+    return nullptr;
+  }
+  return wasm::interp::CompileBytes(cx, dataPointer.unwrap(), byteLength);
+}
+#endif
+
 /* static */
 bool WasmModuleObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs callArgs = CallArgsFromVp(argc, vp);
@@ -1924,6 +2050,47 @@ bool WasmModuleObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   if (!ThrowIfNotConstructing(cx, callArgs, "Module")) {
     return false;
   }
+
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!callArgs.requireAtLeast(cx, "WebAssembly.Module", 1)) {
+      return false;
+    }
+    if (!callArgs.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_BUF_MOD_ARG);
+      return false;
+    }
+    RootedObject bytesObj(cx, &callArgs.get(0).toObject());
+    JSObject* moduleObj = InterpCompileArg(cx, bytesObj);
+    if (!moduleObj) {
+      return false;
+    }
+    callArgs.rval().setObject(*moduleObj);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!callArgs.requireAtLeast(cx, "WebAssembly.Module", 1)) {
+      return false;
+    }
+    if (!callArgs.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_BUF_MOD_ARG);
+      return false;
+    }
+    RootedObject bytesObj(cx, &callArgs.get(0).toObject());
+    int handle = HostCompileBytes(cx, bytesObj);
+    RootedObject moduleObj(cx);
+    if (handle >= 0) {
+      moduleObj = HostMakeModuleObject(cx, handle);
+    }
+    if (!moduleObj) {
+      return false;
+    }
+    callArgs.rval().setObject(*moduleObj);
+    return true;
+  }
+#endif
 
   JS::RootedVector<JSString*> parameterStrings(cx);
   JS::RootedVector<Value> parameterArgs(cx);
@@ -2441,6 +2608,62 @@ bool WasmInstanceObject::construct(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Instance", 1)) {
+      return false;
+    }
+    if (!args.get(0).isObject() ||
+        !wasm::interp::IsModuleObject(&args.get(0).toObject())) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_MOD_ARG);
+      return false;
+    }
+    RootedObject modObj(cx, &args.get(0).toObject());
+    RootedObject importObj(cx);
+    if (!GetImportArg(cx, args.get(1), &importObj)) {
+      return false;
+    }
+    JSObject* instanceObj =
+        wasm::interp::InstantiateModuleObject(cx, modObj, importObj);
+    if (!instanceObj) {
+      return false;
+    }
+    args.rval().setObject(*instanceObj);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Instance", 1)) {
+      return false;
+    }
+    if (!args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_MOD_ARG);
+      return false;
+    }
+    RootedObject modObj(cx, &args.get(0).toObject());
+    int handle = HostModuleHandle(cx, modObj);
+    if (handle < 0) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_MOD_ARG);
+      return false;
+    }
+    RootedObject importObj(cx);
+    if (!GetImportArg(cx, args.get(1), &importObj)) {
+      return false;
+    }
+    if (!HostBindAndInstantiate(cx, handle, importObj)) {
+      return false;
+    }
+    RootedObject instanceObj(cx, HostBuildInstanceObject(cx, handle));
+    if (!instanceObj) {
+      return false;
+    }
+    args.rval().setObject(*instanceObj);
+    return true;
+  }
+#endif
+
   if (!args.requireAtLeast(cx, "WebAssembly.Instance", 1)) {
     return false;
   }
@@ -2651,6 +2874,79 @@ bool WasmMemoryObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   if (!ThrowIfNotConstructing(cx, args, "Memory")) {
     return false;
   }
+
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Memory", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "memory");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    int32_t initial = 0;
+    int32_t maximum = -1;
+    if (!JS_GetProperty(cx, desc, "initial", &v) || !ToInt32(cx, v, &initial)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "maximum", &v)) {
+      return false;
+    }
+    if (!v.isUndefined() && !ToInt32(cx, v, &maximum)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "shared", &v)) {
+      return false;
+    }
+    bool shared = ToBoolean(v);
+    JSObject* memObj = wasm::interp::NewMemoryObjectJS(
+        cx, uint32_t(initial), maximum < 0 ? UINT32_MAX : uint32_t(maximum),
+        shared);
+    if (!memObj) {
+      return false;
+    }
+    args.rval().setObject(*memObj);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Memory", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "memory");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    int32_t initial = 0;
+    int32_t maximum = -1;
+    if (!JS_GetProperty(cx, desc, "initial", &v) || !ToInt32(cx, v, &initial)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "maximum", &v)) {
+      return false;
+    }
+    if (!v.isUndefined() && !ToInt32(cx, v, &maximum)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "shared", &v)) {
+      return false;
+    }
+    bool shared = ToBoolean(v);
+    int objId = wasmhost_mem_new(initial, maximum, shared ? 1 : 0);
+    RootedObject memWrap(cx);
+    if (objId >= 0) {
+      memWrap = HostMakeMemoryWrapper(cx, objId, shared);
+    }
+    if (!memWrap) {
+      JS_ReportErrorASCII(
+          cx, "WebAssembly host passthrough: memory creation failed");
+      return false;
+    }
+    args.rval().setObject(*memWrap);
+    return true;
+  }
+#endif
 
   if (!args.requireAtLeast(cx, "WebAssembly.Memory", 1)) {
     return false;
@@ -3343,6 +3639,85 @@ bool WasmTableObject::construct(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Table", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "table");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    int32_t initial = 0;
+    int32_t maximum = -1;
+    if (!JS_GetProperty(cx, desc, "initial", &v) || !ToInt32(cx, v, &initial)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "maximum", &v)) {
+      return false;
+    }
+    if (!v.isUndefined() && !ToInt32(cx, v, &maximum)) {
+      return false;
+    }
+    bool externref = false;
+    if (JS_GetProperty(cx, desc, "element", &v) && v.isString()) {
+      bool m = false;
+      if (JS_StringEqualsLiteral(cx, v.toString(), "externref", &m)) {
+        externref = m;
+      }
+    }
+    JSObject* tableObj = wasm::interp::NewTableObjectJS(
+        cx, externref ? wasm::interp::VT::ExternRef : wasm::interp::VT::FuncRef,
+        uint32_t(initial), maximum < 0 ? UINT32_MAX : uint32_t(maximum));
+    if (!tableObj) {
+      return false;
+    }
+    args.rval().setObject(*tableObj);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Table", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "table");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    int32_t initial = 0;
+    int32_t maximum = -1;
+    if (!JS_GetProperty(cx, desc, "initial", &v) || !ToInt32(cx, v, &initial)) {
+      return false;
+    }
+    if (!JS_GetProperty(cx, desc, "maximum", &v)) {
+      return false;
+    }
+    if (!v.isUndefined() && !ToInt32(cx, v, &maximum)) {
+      return false;
+    }
+    bool externref = false;
+    if (JS_GetProperty(cx, desc, "element", &v) && v.isString()) {
+      bool m = false;
+      if (JS_StringEqualsLiteral(cx, v.toString(), "externref", &m)) {
+        externref = m;
+      }
+    }
+    int objId = wasmhost_table_new(initial, maximum, externref ? 1 : 0);
+    RootedObject w(cx);
+    if (objId >= 0) {
+      w = HostMakeObjIdWrapper(cx, objId);
+    }
+    if (!w) {
+      JS_ReportErrorASCII(
+          cx, "WebAssembly host passthrough: table creation failed");
+      return false;
+    }
+    args.rval().setObject(*w);
+    return true;
+  }
+#endif
+
   if (!args.requireAtLeast(cx, "WebAssembly.Table", 1)) {
     return false;
   }
@@ -3761,6 +4136,122 @@ bool WasmGlobalObject::construct(JSContext* cx, unsigned argc, Value* vp) {
   if (!ThrowIfNotConstructing(cx, args, "Global")) {
     return false;
   }
+
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Global", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "global");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    wasm::interp::VT vt = wasm::interp::VT::F64;
+    if (JS_GetProperty(cx, desc, "value", &v) && v.isString()) {
+      RootedString s(cx, v.toString());
+      bool m = false;
+      if (JS_StringEqualsLiteral(cx, s, "i32", &m) && m) {
+        vt = wasm::interp::VT::I32;
+      } else if (JS_StringEqualsLiteral(cx, s, "i64", &m) && m) {
+        vt = wasm::interp::VT::I64;
+      } else if (JS_StringEqualsLiteral(cx, s, "f32", &m) && m) {
+        vt = wasm::interp::VT::F32;
+      } else if (JS_StringEqualsLiteral(cx, s, "externref", &m) && m) {
+        vt = wasm::interp::VT::ExternRef;
+      } else if (JS_StringEqualsLiteral(cx, s, "funcref", &m) && m) {
+        vt = wasm::interp::VT::FuncRef;
+      }
+    }
+    if (!JS_GetProperty(cx, desc, "mutable", &v)) {
+      return false;
+    }
+    bool mut = ToBoolean(v);
+    wasm::interp::Cell cell;
+    cell.u64 = 0;
+    RootedValue initRef(cx, args.get(1));
+    RootedValue initArg(cx, args.get(1));
+    switch (vt) {
+      case wasm::interp::VT::I32: {
+        int32_t i = 0;
+        if (args.length() >= 2 && !ToInt32(cx, initArg, &i)) return false;
+        cell.i32 = i;
+        break;
+      }
+      case wasm::interp::VT::I64: {
+        if (args.length() >= 2) {
+          JS::BigInt* bi = js::ToBigInt(cx, initArg);
+          if (!bi) return false;
+          cell.i64 = JS::BigInt::toInt64(bi);
+        }
+        break;
+      }
+      case wasm::interp::VT::F32: {
+        double d = 0;
+        if (args.length() >= 2 && !ToNumber(cx, initArg, &d)) return false;
+        cell.f32 = float(d);
+        break;
+      }
+      case wasm::interp::VT::F64: {
+        double d = 0;
+        if (args.length() >= 2 && !ToNumber(cx, initArg, &d)) return false;
+        cell.f64 = d;
+        break;
+      }
+      default:
+        break;  // ref types use initRef
+    }
+    JSObject* gObj =
+        wasm::interp::NewGlobalObjectJS(cx, vt, mut, &cell, initRef);
+    if (!gObj) {
+      return false;
+    }
+    args.rval().setObject(*gObj);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!args.requireAtLeast(cx, "WebAssembly.Global", 1) ||
+        !args.get(0).isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_DESC_ARG, "global");
+      return false;
+    }
+    RootedObject desc(cx, &args[0].toObject());
+    RootedValue v(cx);
+    int kind = 3;  // f64 default
+    if (JS_GetProperty(cx, desc, "value", &v) && v.isString()) {
+      RootedString s(cx, v.toString());
+      bool m = false;
+      if (JS_StringEqualsLiteral(cx, s, "i32", &m) && m) {
+        kind = 0;
+      } else if (JS_StringEqualsLiteral(cx, s, "i64", &m) && m) {
+        kind = 1;
+      } else if (JS_StringEqualsLiteral(cx, s, "f32", &m) && m) {
+        kind = 2;
+      }
+    }
+    if (!JS_GetProperty(cx, desc, "mutable", &v)) {
+      return false;
+    }
+    bool mut = ToBoolean(v);
+    double initVal = 0;
+    if (args.length() >= 2 && !ToNumber(cx, args.get(1), &initVal)) {
+      return false;
+    }
+    int objId = wasmhost_global_new(initVal, kind, mut ? 1 : 0);
+    RootedObject w(cx);
+    if (objId >= 0) {
+      w = HostMakeObjIdWrapper(cx, objId);
+    }
+    if (!w) {
+      JS_ReportErrorASCII(
+          cx, "WebAssembly host passthrough: global creation failed");
+      return false;
+    }
+    args.rval().setObject(*w);
+    return true;
+  }
+#endif
 
   if (!args.requireAtLeast(cx, "WebAssembly.Global", 1)) {
     return false;
@@ -5045,6 +5536,57 @@ static bool WebAssembly_compile(JSContext* cx, unsigned argc, Value* vp) {
 
   CallArgs callArgs = CallArgsFromVp(argc, vp);
 
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    if (!callArgs.requireAtLeast(cx, "WebAssembly.compile", 1)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedValue arg0(cx, callArgs.get(0));
+    if (!arg0.isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_BUF_MOD_ARG);
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedObject bytesObj(cx, &arg0.toObject());
+    RootedObject moduleObj(cx, InterpCompileArg(cx, bytesObj));
+    if (!moduleObj) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedValue result(cx, ObjectValue(*moduleObj));
+    if (!PromiseObject::resolve(cx, promise, result)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    callArgs.rval().setObject(*promise);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    if (!callArgs.requireAtLeast(cx, "WebAssembly.compile", 1)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedValue arg0(cx, callArgs.get(0));
+    if (!arg0.isObject()) {
+      JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_BAD_BUF_MOD_ARG);
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedObject bytesObj(cx, &arg0.toObject());
+    int handle = HostCompileBytes(cx, bytesObj);
+    RootedObject moduleObj(cx);
+    if (handle >= 0) {
+      moduleObj = HostMakeModuleObject(cx, handle);
+    }
+    if (!moduleObj) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedValue result(cx, ObjectValue(*moduleObj));
+    if (!PromiseObject::resolve(cx, promise, result)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    callArgs.rval().setObject(*promise);
+    return true;
+  }
+#endif
+
   JS::RootedVector<JSString*> parameterStrings(cx);
   JS::RootedVector<Value> parameterArgs(cx);
   bool canCompileStrings = false;
@@ -5122,6 +5664,848 @@ static bool GetInstantiateArgs(JSContext* cx, const CallArgs& callArgs,
   return true;
 }
 
+#if defined(__EMSCRIPTEN__)
+#  include <emscripten.h>
+#  include "js/ArrayBuffer.h"        // JS::NewArrayBufferWithUserOwnedContents
+#  include "js/SharedArrayBuffer.h"  // JS::NewSharedArrayBuffer
+#  include "js/CallAndConstruct.h"   // JS_CallFunctionValue
+// -- Host-passthrough wasm (wasm32-emscripten) ------------------------------
+// There is no in-process wasm compiler (the JIT is disabled), so guest
+// WebAssembly is compiled+instantiated on the HOST browser's WebAssembly engine
+// via the wasm-host-bridge.js js-library; its exports are bridged back as native
+// functions, its (function) imports are bridged out to guest callbacks, and its
+// linear memory is mirrored into a guest buffer (see HostMakeMemoryWrapper). The
+// extern "C" declarations live near WasmModuleObject::construct (used earlier).
+
+
+// Guest JS functions supplied as wasm imports, kept alive and indexed by id so
+// the host engine can call them back via wasmhost_invoke_import. Leaked for the
+// process lifetime (an instance may be called at any later time).
+static JS::PersistentRootedObject* gImportCallbacks = nullptr;
+static uint32_t gImportCallbackCount = 0;
+
+static int RegisterImportCallback(JSContext* cx, HandleValue fn) {
+  if (!gImportCallbacks) {
+    RootedObject obj(cx, JS_NewPlainObject(cx));
+    if (!obj) {
+      return -1;
+    }
+    gImportCallbacks = new JS::PersistentRootedObject(cx, obj);
+  }
+  RootedObject obj(cx, *gImportCallbacks);
+  uint32_t id = gImportCallbackCount++;
+  RootedValue v(cx, fn);
+  if (!JS_SetElement(cx, obj, id, v)) {
+    return -1;
+  }
+  return int(id);
+}
+
+// Called by a host import shim while the host wasm runs (reentrant: nested in a
+// guest export call or in instantiation). Invokes guest import callback `id`
+// with `argc` numeric args read from guest memory; returns its result as a
+// double. i64/BigInt and reference types are not handled.
+extern "C" EMSCRIPTEN_KEEPALIVE double wasmhost_invoke_import(
+    int id, const double* args, int argc) {
+  JSContext* cx = js::TlsContext.get();
+  if (!cx || !gImportCallbacks) {
+    return 0;
+  }
+  double local[64];
+  int n = argc > 64 ? 64 : argc;
+  for (int i = 0; i < n; i++) {
+    local[i] = args[i];
+  }
+
+  RootedObject obj(cx, *gImportCallbacks);
+  RootedValue fnVal(cx);
+  if (!JS_GetElement(cx, obj, uint32_t(id), &fnVal) || !IsCallable(fnVal)) {
+    return 0;
+  }
+  JS::RootedValueVector argv(cx);
+  for (int i = 0; i < n; i++) {
+    if (!argv.append(NumberValue(local[i]))) {
+      return 0;
+    }
+  }
+  RootedValue rval(cx);
+  if (!JS_CallFunctionValue(cx, nullptr, fnVal, JS::HandleValueArray(argv),
+                            &rval)) {
+    // The guest callback threw; we cannot propagate across the host wasm frame,
+    // so swallow it (best-effort) and return 0.
+    if (cx->isExceptionPending()) {
+      JS_ClearPendingException(cx);
+    }
+    return 0;
+  }
+  double d = 0;
+  if (rval.isNumber()) {
+    d = rval.toNumber();
+  } else if (!rval.isUndefined()) {
+    (void)ToNumber(cx, rval, &d);
+  }
+  return d;
+}
+
+// Native backing for a bridged wasm export function. Extended slot 0 holds the
+// host instance handle, slot 1 the export index. Numeric args/results
+// round-trip through double (i32/f32/f64); i64/BigInt and reference types are
+// not yet handled.
+static bool WasmHostExportCall(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  int handle = callee.getExtendedSlot(0).toInt32();
+  int index = callee.getExtendedSlot(1).toInt32();
+
+  double buf[64];
+  unsigned n = args.length() > 64 ? 64 : args.length();
+  for (unsigned i = 0; i < n; i++) {
+    double d;
+    if (!ToNumber(cx, args[i], &d)) {
+      return false;
+    }
+    buf[i] = d;
+  }
+  double r = wasmhost_call(handle, index, buf, int(n));
+  args.rval().setNumber(r);
+  return true;
+}
+
+// Bridge function imports for an already-compiled `handle`: find each import in
+// `importObj`, register it -> a callback id (-1 otherwise), then build the host
+// instance. Returns false (+ reports) on failure.
+static bool HostBindAndInstantiate(JSContext* cx, int handle,
+                                   HandleObject importObj) {
+  int importCount = wasmhost_import_count(handle);
+  int* callbackIds =
+      js_pod_malloc<int>(size_t(importCount > 0 ? importCount : 1));
+  if (!callbackIds) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  for (int i = 0; i < importCount; i++) {
+    callbackIds[i] = -1;
+    int kind = wasmhost_import_kind(handle, i);
+    char modbuf[256];
+    char namebuf[256];
+    wasmhost_import_module(handle, i, modbuf, sizeof(modbuf));
+    wasmhost_import_name(handle, i, namebuf, sizeof(namebuf));
+    if (!importObj) {
+      continue;
+    }
+    RootedValue modVal(cx);
+    if (!JS_GetProperty(cx, importObj, modbuf, &modVal) || !modVal.isObject()) {
+      continue;
+    }
+    RootedObject modObj(cx, &modVal.toObject());
+    RootedValue val(cx);
+    if (!JS_GetProperty(cx, modObj, namebuf, &val)) {
+      continue;
+    }
+    if (kind == 0) {  // function -> guest callback id
+      if (IsCallable(val)) {
+        callbackIds[i] = RegisterImportCallback(cx, val);
+      }
+    } else if (val.isObject()) {  // memory/table/global -> host object id
+      RootedObject valObj(cx, &val.toObject());
+      callbackIds[i] = HostObjId(cx, valObj);
+    }
+  }
+
+  int rc = wasmhost_instantiate(handle, callbackIds, importCount);
+  js_free(callbackIds);
+  if (rc != 0) {
+    JS_ReportErrorASCII(cx,
+                        "WebAssembly host passthrough: instantiation failed");
+    return false;
+  }
+  return true;
+}
+
+// Build an `{ exports }` instance object for an instantiated `handle`. Function,
+// memory, table, and global exports are all bridged to guest-side wrappers; only
+// unrecognized kinds (e.g. tags) remain null.
+static JSObject* HostBuildInstanceObject(JSContext* cx, int handle) {
+  RootedObject exportsObj(cx, JS_NewPlainObject(cx));
+  if (!exportsObj) {
+    return nullptr;
+  }
+  int count = wasmhost_export_count(handle);
+  for (int i = 0; i < count; i++) {
+    char namebuf[256];
+    int nameLen = wasmhost_export_name(handle, i, namebuf, sizeof(namebuf));
+    Rooted<JSAtom*> nameAtom(cx, Atomize(cx, namebuf, size_t(nameLen)));
+    if (!nameAtom) {
+      return nullptr;
+    }
+    RootedValue exportVal(cx);
+    int ekind = wasmhost_export_kind(handle, i);
+    if (ekind == 0) {  // function
+      Rooted<JSFunction*> fn(
+          cx, NewNativeFunction(cx, WasmHostExportCall, 0, nameAtom,
+                                gc::AllocKind::FUNCTION_EXTENDED));
+      if (!fn) {
+        return nullptr;
+      }
+      fn->setExtendedSlot(0, Int32Value(handle));
+      fn->setExtendedSlot(1, Int32Value(i));
+      exportVal.setObject(*fn);
+    } else if (ekind == 2) {  // memory: register + build a mirrored wrapper
+      int objId = wasmhost_export_register_mem(handle, i);
+      if (objId >= 0) {
+        RootedObject memWrap(
+            cx, HostMakeMemoryWrapper(cx, objId,
+                                      wasmhost_mem_is_shared(objId) != 0));
+        if (!memWrap) {
+          return nullptr;
+        }
+        exportVal.setObject(*memWrap);
+      } else {
+        exportVal.setNull();
+      }
+    } else if (ekind == 1) {  // table: register + build a get/set/grow wrapper
+      int objId = wasmhost_export_register_obj(handle, i);
+      if (objId >= 0) {
+        RootedObject tableWrap(cx, HostMakeTableWrapper(cx, objId));
+        if (!tableWrap) {
+          return nullptr;
+        }
+        exportVal.setObject(*tableWrap);
+      } else {
+        exportVal.setNull();
+      }
+    } else if (ekind == 3) {  // global: register + build a value accessor wrapper
+      int objId = wasmhost_export_register_obj(handle, i);
+      if (objId >= 0) {
+        RootedObject globalWrap(cx, HostMakeGlobalWrapper(cx, objId));
+        if (!globalWrap) {
+          return nullptr;
+        }
+        exportVal.setObject(*globalWrap);
+      } else {
+        exportVal.setNull();
+      }
+    } else {
+      exportVal.setNull();
+    }
+    if (!JS_DefineProperty(cx, exportsObj, namebuf, exportVal,
+                           JSPROP_ENUMERATE)) {
+      return nullptr;
+    }
+  }
+  RootedObject instanceObj(cx, JS_NewPlainObject(cx));
+  if (!instanceObj) {
+    return nullptr;
+  }
+  RootedValue val(cx, ObjectValue(*exportsObj));
+  if (!JS_DefineProperty(cx, instanceObj, "exports", val, JSPROP_ENUMERATE)) {
+    return nullptr;
+  }
+  return instanceObj;
+}
+
+// An opaque "module" object that just carries the host compile `handle` (a
+// non-enumerable property). Not a real WasmModuleObject -- instanceof fails.
+static const char* const kHostModuleHandleProp = "__wasmHostHandle";
+
+static JSObject* HostMakeModuleObject(JSContext* cx, int handle) {
+  RootedObject moduleObj(cx, JS_NewPlainObject(cx));
+  if (!moduleObj) {
+    return nullptr;
+  }
+  RootedValue h(cx, Int32Value(handle));
+  if (!JS_DefineProperty(cx, moduleObj, kHostModuleHandleProp, h, 0)) {
+    return nullptr;
+  }
+  return moduleObj;
+}
+
+static int HostModuleHandle(JSContext* cx, HandleObject obj) {
+  RootedValue v(cx);
+  if (!JS_GetProperty(cx, obj, kHostModuleHandleProp, &v) || !v.isInt32()) {
+    return -1;
+  }
+  return v.toInt32();
+}
+
+// Guest wrappers for host Memory/Table/Global objects carry the host registry
+// id in a non-enumerable property.
+static const char* const kHostObjIdProp = "__wasmHostObjId";
+
+static int HostObjId(JSContext* cx, HandleObject obj) {
+  RootedValue v(cx);
+  if (!JS_GetProperty(cx, obj, kHostObjIdProp, &v) || !v.isInt32()) {
+    return -1;
+  }
+  return v.toInt32();
+}
+
+// Build a guest WebAssembly.Memory-like wrapper for an existing host memory
+// `objId`: a "mirror" ArrayBuffer over a js_malloc'd, user-owned (stable, never
+// GC-moved) region that content's HEAPU8 views. The mirror is kept in sync with
+// the host memory around export/import calls (see whSyncMem in the js-library).
+static JSObject* HostMakeMemoryWrapper(JSContext* cx, int objId, bool shared) {
+  size_t len = size_t(wasmhost_mem_bytelength(objId));
+  if (len == 0) {
+    len = 1;
+  }
+  RootedObject ab(cx);
+  uint8_t* mirror = nullptr;
+  if (shared) {
+    // Shared memory: content checks `buffer instanceof SharedArrayBuffer`
+    // (emscripten pthreads), so the mirror must be a real SAB. Its data is
+    // engine-owned and non-movable, so the pointer is stable for syncing.
+    ab = JS::NewSharedArrayBuffer(cx, len);
+    if (!ab) {
+      JS_ReportErrorASCII(
+          cx, "WebAssembly host passthrough: shared memory unavailable");
+      return nullptr;
+    }
+    JS::AutoCheckCannotGC nogc;
+    bool isSharedMem = false;
+    mirror = JS::GetSharedArrayBufferData(ab, &isSharedMem, nogc);
+  } else {
+    mirror = js_pod_calloc<uint8_t>(len);
+    if (!mirror) {
+      ReportOutOfMemory(cx);
+      return nullptr;
+    }
+    ab = JS::NewArrayBufferWithUserOwnedContents(cx, len, mirror);
+    if (!ab) {
+      js_free(mirror);
+      return nullptr;
+    }
+  }
+  if (!mirror) {
+    return nullptr;
+  }
+  wasmhost_obj_set_mirror(objId, mirror, int(len));
+
+  RootedObject wrapper(cx, JS_NewPlainObject(cx));
+  if (!wrapper) {
+    return nullptr;
+  }
+  RootedValue idv(cx, Int32Value(objId));
+  if (!JS_DefineProperty(cx, wrapper, kHostObjIdProp, idv, 0)) {
+    return nullptr;
+  }
+  RootedValue abv(cx, ObjectValue(*ab));
+  if (!JS_DefineProperty(cx, wrapper, "buffer", abv, JSPROP_ENUMERATE)) {
+    return nullptr;
+  }
+  return wrapper;
+}
+
+// Minimal guest wrapper carrying just the host obj id: enough to bind a host
+// table/global as an *import* (it just needs its obj id). For *exports* the guest
+// gets a functional wrapper instead (HostMakeTableWrapper / HostMakeGlobalWrapper).
+static JSObject* HostMakeObjIdWrapper(JSContext* cx, int objId) {
+  RootedObject wrapper(cx, JS_NewPlainObject(cx));
+  if (!wrapper) {
+    return nullptr;
+  }
+  RootedValue idv(cx, Int32Value(objId));
+  if (!JS_DefineProperty(cx, wrapper, kHostObjIdProp, idv, 0)) {
+    return nullptr;
+  }
+  return wrapper;
+}
+
+// Per-index cache of get() trampolines on a table wrapper, so repeated
+// `table.get(i)` returns the same function object (emscripten's getWasmTableEntry
+// asserts reference equality) and so `table.set(i, fn)` can make get() return the
+// guest fn that was set.
+static const char* const kHostTableCacheProp = "__wasmHostTblCache";
+
+// Native backing for a table slot returned by table.get(idx): extended slot 0 is
+// the host table's obj id, slot 1 the index. Calls route to wasmhost_table_call,
+// which invokes the host table entry. Numeric args/results round-trip through
+// double (i64/ref not handled), as with bridged export functions.
+static bool WasmHostTableCall(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSFunction& callee = args.callee().as<JSFunction>();
+  int objId = callee.getExtendedSlot(0).toInt32();
+  int idx = callee.getExtendedSlot(1).toInt32();
+  double buf[64];
+  unsigned n = args.length() > 64 ? 64 : args.length();
+  for (unsigned i = 0; i < n; i++) {
+    double d;
+    if (!ToNumber(cx, args[i], &d)) {
+      return false;
+    }
+    buf[i] = d;
+  }
+  double r = wasmhost_table_call(objId, idx, buf, int(n));
+  args.rval().setNumber(r);
+  return true;
+}
+
+static JSObject* HostTableCacheObject(JSContext* cx, HandleObject self) {
+  RootedValue cacheV(cx);
+  if (!JS_GetProperty(cx, self, kHostTableCacheProp, &cacheV)) {
+    return nullptr;
+  }
+  if (cacheV.isObject()) {
+    return &cacheV.toObject();
+  }
+  RootedObject cache(cx, JS_NewPlainObject(cx));
+  if (!cache) {
+    return nullptr;
+  }
+  RootedValue cv(cx, ObjectValue(*cache));
+  if (!JS_DefineProperty(cx, self, kHostTableCacheProp, cv, 0)) {
+    return nullptr;
+  }
+  return cache;
+}
+
+static bool WasmHostTableGet(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setNull();
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  int objId = HostObjId(cx, self);
+  double dv;
+  if (!ToNumber(cx, args.get(0), &dv)) {
+    return false;
+  }
+  int32_t idx = int32_t(dv);
+  RootedObject cache(cx, HostTableCacheObject(cx, self));
+  if (!cache) {
+    return false;
+  }
+  RootedValue cached(cx);
+  if (!JS_GetElement(cx, cache, uint32_t(idx), &cached)) {
+    return false;
+  }
+  if (cached.isObject()) {
+    args.rval().set(cached);
+    return true;
+  }
+  Rooted<JSAtom*> noName(cx, nullptr);
+  Rooted<JSFunction*> fn(
+      cx, NewNativeFunction(cx, WasmHostTableCall, 0, noName,
+                            gc::AllocKind::FUNCTION_EXTENDED));
+  if (!fn) {
+    return false;
+  }
+  fn->setExtendedSlot(0, Int32Value(objId));
+  fn->setExtendedSlot(1, Int32Value(idx));
+  RootedValue fnv(cx, ObjectValue(*fn));
+  if (!JS_SetElement(cx, cache, uint32_t(idx), fnv)) {
+    return false;
+  }
+  args.rval().set(fnv);
+  return true;
+}
+
+static bool WasmHostTableSet(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setUndefined();
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  int objId = HostObjId(cx, self);
+  double dv;
+  if (!ToNumber(cx, args.get(0), &dv)) {
+    return false;
+  }
+  int32_t idx = int32_t(dv);
+  RootedValue fnVal(cx, args.get(1));
+  // A bridged host export (our WasmHostExportCall native) IS a real host wasm
+  // function with a concrete type -- put it straight into the host table so
+  // call_indirect type-checks. (emscripten addFunction / wasm-bindgen closures set
+  // exactly these typed wrappers; an untyped JS shim would trap call_indirect with
+  // "function signature mismatch".)
+  if (fnVal.isObject() && fnVal.toObject().is<JSFunction>() &&
+      fnVal.toObject().as<JSFunction>().maybeNative() == WasmHostExportCall) {
+    JSFunction& srcFn = fnVal.toObject().as<JSFunction>();
+    int srcHandle = srcFn.getExtendedSlot(0).toInt32();
+    int srcIdx = srcFn.getExtendedSlot(1).toInt32();
+    if (wasmhost_table_set_hostfn(objId, idx, srcHandle, srcIdx) == 0) {
+      RootedObject cache(cx, HostTableCacheObject(cx, self));
+      if (!cache || !JS_SetElement(cx, cache, uint32_t(idx), fnVal)) {
+        return false;
+      }
+      args.rval().setUndefined();
+      return true;
+    }
+  }
+  if (fnVal.isNull()) {
+    wasmhost_table_set_null(objId, idx);
+    args.rval().setUndefined();
+    return true;
+  }
+  // A funcref table can only hold a wasm function or null. A plain JS function is
+  // rejected (TypeError) exactly as the real WebAssembly.Table.set does -- it has no
+  // concrete wasm type, so an untyped wrapper would trap call_indirect ("function
+  // signature mismatch"). Throwing here is what makes emscripten's addFunction catch
+  // the TypeError and fall back to convertJsFunctionToWasm (a typed wrapper module,
+  // instantiated through this passthrough -> a bridged export handled above).
+  JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_NOT_FUNCTION,
+                            "WebAssembly.Table.set value");
+  return false;
+}
+
+static bool WasmHostTableGrow(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setInt32(-1);
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  int objId = HostObjId(cx, self);
+  double dv;
+  if (!ToNumber(cx, args.get(0), &dv)) {
+    return false;
+  }
+  args.rval().setInt32(wasmhost_table_grow(objId, int(dv)));
+  return true;
+}
+
+static bool WasmHostTableLengthGetter(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setInt32(0);
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  args.rval().setInt32(wasmhost_table_length(HostObjId(cx, self)));
+  return true;
+}
+
+static bool WasmHostGlobalValueGetter(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setUndefined();
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  args.rval().setNumber(wasmhost_global_get(HostObjId(cx, self)));
+  return true;
+}
+
+static bool WasmHostGlobalValueSetter(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (!args.thisv().isObject()) {
+    args.rval().setUndefined();
+    return true;
+  }
+  RootedObject self(cx, &args.thisv().toObject());
+  double d;
+  if (!ToNumber(cx, args.get(0), &d)) {
+    return false;
+  }
+  wasmhost_global_set(HostObjId(cx, self), d);
+  args.rval().setUndefined();
+  return true;
+}
+
+// Guest WebAssembly.Table-like wrapper for an existing host table `objId`:
+// get/set/grow methods + a length getter route to the host table via the bridge.
+// Backs emscripten's getWasmTableEntry / addFunction on a passthrough module.
+static JSObject* HostMakeTableWrapper(JSContext* cx, int objId) {
+  RootedObject wrapper(cx, JS_NewPlainObject(cx));
+  if (!wrapper) {
+    return nullptr;
+  }
+  RootedValue idv(cx, Int32Value(objId));
+  if (!JS_DefineProperty(cx, wrapper, kHostObjIdProp, idv, 0)) {
+    return nullptr;
+  }
+  if (!JS_DefineFunction(cx, wrapper, "get", WasmHostTableGet, 1,
+                         JSPROP_ENUMERATE) ||
+      !JS_DefineFunction(cx, wrapper, "set", WasmHostTableSet, 2,
+                         JSPROP_ENUMERATE) ||
+      !JS_DefineFunction(cx, wrapper, "grow", WasmHostTableGrow, 1,
+                         JSPROP_ENUMERATE)) {
+    return nullptr;
+  }
+  if (!JS_DefineProperty(cx, wrapper, "length", WasmHostTableLengthGetter,
+                         nullptr, JSPROP_ENUMERATE)) {
+    return nullptr;
+  }
+  return wrapper;
+}
+
+// Guest WebAssembly.Global-like wrapper for an existing host global `objId`: a
+// `value` accessor routes to the host global (i64 is lossy; see the js-library).
+static JSObject* HostMakeGlobalWrapper(JSContext* cx, int objId) {
+  RootedObject wrapper(cx, JS_NewPlainObject(cx));
+  if (!wrapper) {
+    return nullptr;
+  }
+  RootedValue idv(cx, Int32Value(objId));
+  if (!JS_DefineProperty(cx, wrapper, kHostObjIdProp, idv, 0)) {
+    return nullptr;
+  }
+  if (!JS_DefineProperty(cx, wrapper, "value", WasmHostGlobalValueGetter,
+                         WasmHostGlobalValueSetter, JSPROP_ENUMERATE)) {
+    return nullptr;
+  }
+  return wrapper;
+}
+
+// Compile `bytesObj` (a BufferSource) on the host; returns a handle or -1 (+
+// reports an error).
+static int HostCompileBytes(JSContext* cx, HandleObject bytesObj) {
+  JSObject* unwrapped = CheckedUnwrapStatic(bytesObj);
+  SharedMem<uint8_t*> dataPointer;
+  size_t byteLength;
+  bool isShared;
+  if (!unwrapped ||
+      !IsBufferSource(cx, unwrapped, /*allowShared*/ true,
+                      /*allowResizable*/ true, &dataPointer, &byteLength,
+                      &isShared)) {
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_BUF_MOD_ARG);
+    return -1;
+  }
+  int handle = wasmhost_compile(dataPointer.unwrap(), int(byteLength));
+  if (handle < 0) {
+    JS_ReportErrorASCII(cx, "WebAssembly host passthrough: compile failed");
+    return -1;
+  }
+  return handle;
+}
+
+// instantiate()'s first arg is either a BufferSource (-> { module, instance }) or
+// a host module object (-> instance). Bridges imports from `importObj`.
+static bool HostPassthroughInstantiate(JSContext* cx, HandleObject firstArg,
+                                       HandleObject importObj,
+                                       MutableHandleValue out) {
+  int handle = HostModuleHandle(cx, firstArg);
+  bool wasModule = handle >= 0;
+  if (!wasModule) {
+    handle = HostCompileBytes(cx, firstArg);
+    if (handle < 0) {
+      return false;
+    }
+  }
+  if (!HostBindAndInstantiate(cx, handle, importObj)) {
+    return false;
+  }
+
+  RootedObject instanceObj(cx, HostBuildInstanceObject(cx, handle));
+  if (!instanceObj) {
+    return false;
+  }
+  if (wasModule) {
+    out.setObject(*instanceObj);
+    return true;
+  }
+  RootedObject moduleObj(cx, HostMakeModuleObject(cx, handle));
+  RootedObject resultObj(cx, JS_NewPlainObject(cx));
+  if (!moduleObj || !resultObj) {
+    return false;
+  }
+  RootedValue val(cx, ObjectValue(*moduleObj));
+  if (!JS_DefineProperty(cx, resultObj, "module", val, JSPROP_ENUMERATE)) {
+    return false;
+  }
+  val.setObject(*instanceObj);
+  if (!JS_DefineProperty(cx, resultObj, "instance", val, JSPROP_ENUMERATE)) {
+    return false;
+  }
+  out.setObject(*resultObj);
+  return true;
+}
+
+// -- Streaming (compileStreaming / instantiateStreaming) --------------------
+// Resolve the Response promise, call response.arrayBuffer(), then compile (and
+// optionally instantiate) the bytes on the host. State crosses the async steps
+// in a plain closure object: { promise, importObj, instantiate }.
+static bool HostStream_OnBytes(JSContext* cx, unsigned argc, Value* vp);
+static bool HostStream_OnResponse(JSContext* cx, unsigned argc, Value* vp);
+static bool HostStream_OnReject(JSContext* cx, unsigned argc, Value* vp);
+
+static JSObject* HostStreamClosure(HandleObject callee) {
+  return &callee->as<JSFunction>().getExtendedSlot(0).toObject();
+}
+
+static bool HostStream_OnReject(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+  RootedObject closure(cx, HostStreamClosure(callee));
+  RootedValue promiseVal(cx);
+  if (!JS_GetProperty(cx, closure, "promise", &promiseVal)) {
+    return false;
+  }
+  RootedObject promiseObj(cx, &promiseVal.toObject());
+  RootedValue reason(cx, args.get(0));
+  JS::RejectPromise(cx, promiseObj, reason);
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool HostStream_OnResponse(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+  RootedObject closure(cx, HostStreamClosure(callee));
+  RootedValue promiseVal(cx);
+  if (!JS_GetProperty(cx, closure, "promise", &promiseVal)) {
+    return false;
+  }
+  RootedObject promiseObj(cx, &promiseVal.toObject());
+
+  RootedValue resp(cx, args.get(0));
+  if (!resp.isObject()) {
+    JS::RejectPromise(cx, promiseObj, resp);
+    args.rval().setUndefined();
+    return true;
+  }
+  RootedObject respObj(cx, &resp.toObject());
+  RootedValue abPromise(cx);
+  if (!JS_CallFunctionName(cx, respObj, "arrayBuffer",
+                           JS::HandleValueArray::empty(), &abPromise)) {
+    RootedValue exn(cx, UndefinedValue());
+    if (JS_GetPendingException(cx, &exn)) {
+      JS_ClearPendingException(cx);
+    }
+    JS::RejectPromise(cx, promiseObj, exn);
+    args.rval().setUndefined();
+    return true;
+  }
+
+  RootedFunction onBytes(
+      cx, NewNativeFunction(cx, HostStream_OnBytes, 1, nullptr,
+                            gc::AllocKind::FUNCTION_EXTENDED, GenericObject));
+  RootedFunction onRej(
+      cx, NewNativeFunction(cx, HostStream_OnReject, 1, nullptr,
+                            gc::AllocKind::FUNCTION_EXTENDED, GenericObject));
+  if (!onBytes || !onRej) {
+    return false;
+  }
+  onBytes->setExtendedSlot(0, ObjectValue(*closure));
+  onRej->setExtendedSlot(0, ObjectValue(*closure));
+  RootedObject abResolve(cx, PromiseObject::unforgeableResolve(cx, abPromise));
+  if (!abResolve || !JS::AddPromiseReactions(cx, abResolve, onBytes, onRej)) {
+    return false;
+  }
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool HostStream_OnBytes(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+  RootedObject closure(cx, HostStreamClosure(callee));
+  RootedValue promiseVal(cx);
+  RootedValue importVal(cx);
+  RootedValue instVal(cx);
+  if (!JS_GetProperty(cx, closure, "promise", &promiseVal) ||
+      !JS_GetProperty(cx, closure, "importObj", &importVal) ||
+      !JS_GetProperty(cx, closure, "instantiate", &instVal)) {
+    return false;
+  }
+  RootedObject promiseObj(cx, &promiseVal.toObject());
+
+  RootedValue bytesVal(cx, args.get(0));
+  if (!bytesVal.isObject()) {
+    JS::RejectPromise(cx, promiseObj, bytesVal);
+    args.rval().setUndefined();
+    return true;
+  }
+  RootedObject bytesObj(cx, &bytesVal.toObject());
+
+  RootedValue result(cx);
+  bool ok;
+  RootedObject importObj(
+      cx, importVal.isObject() ? &importVal.toObject() : nullptr);
+  if (wasm::UseInterp()) {
+    RootedObject imod(cx, InterpCompileArg(cx, bytesObj));
+    ok = imod != nullptr;
+    if (ok && instVal.toBoolean()) {
+      RootedObject inst(
+          cx, wasm::interp::InstantiateModuleObject(cx, imod, importObj));
+      ok = inst != nullptr;
+      if (ok) {
+        RootedObject resultObj(cx, JS_NewPlainObject(cx));
+        ok = resultObj != nullptr;
+        if (ok) {
+          RootedValue v(cx, ObjectValue(*imod));
+          ok = JS_DefineProperty(cx, resultObj, "module", v, JSPROP_ENUMERATE);
+          if (ok) {
+            v.setObject(*inst);
+            ok = JS_DefineProperty(cx, resultObj, "instance", v,
+                                   JSPROP_ENUMERATE);
+          }
+          if (ok) result.setObject(*resultObj);
+        }
+      }
+    } else if (ok) {
+      result.setObject(*imod);
+    }
+  } else if (instVal.toBoolean()) {
+    ok = HostPassthroughInstantiate(cx, bytesObj, importObj, &result);
+  } else {
+    int handle = HostCompileBytes(cx, bytesObj);
+    ok = handle >= 0;
+    if (ok) {
+      RootedObject m(cx, HostMakeModuleObject(cx, handle));
+      ok = m != nullptr;
+      if (ok) {
+        result.setObject(*m);
+      }
+    }
+  }
+  if (!ok) {
+    RootedValue exn(cx, UndefinedValue());
+    if (JS_GetPendingException(cx, &exn)) {
+      JS_ClearPendingException(cx);
+    }
+    JS::RejectPromise(cx, promiseObj, exn);
+    args.rval().setUndefined();
+    return true;
+  }
+  JS::ResolvePromise(cx, promiseObj, result);
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool HostStreamingInstantiate(JSContext* cx, HandleValue responsePromise,
+                                     HandleObject importObj, bool instantiate,
+                                     Handle<PromiseObject*> resultPromise) {
+  RootedObject closure(cx, JS_NewPlainObject(cx));
+  if (!closure) {
+    return false;
+  }
+  RootedValue v(cx, ObjectValue(*resultPromise));
+  if (!JS_DefineProperty(cx, closure, "promise", v, 0)) {
+    return false;
+  }
+  v = importObj ? ObjectValue(*importObj) : NullValue();
+  if (!JS_DefineProperty(cx, closure, "importObj", v, 0)) {
+    return false;
+  }
+  v.setBoolean(instantiate);
+  if (!JS_DefineProperty(cx, closure, "instantiate", v, 0)) {
+    return false;
+  }
+
+  RootedFunction onResp(
+      cx, NewNativeFunction(cx, HostStream_OnResponse, 1, nullptr,
+                            gc::AllocKind::FUNCTION_EXTENDED, GenericObject));
+  RootedFunction onRej(
+      cx, NewNativeFunction(cx, HostStream_OnReject, 1, nullptr,
+                            gc::AllocKind::FUNCTION_EXTENDED, GenericObject));
+  if (!onResp || !onRej) {
+    return false;
+  }
+  onResp->setExtendedSlot(0, ObjectValue(*closure));
+  onRej->setExtendedSlot(0, ObjectValue(*closure));
+  RootedObject resolve(cx,
+                       PromiseObject::unforgeableResolve(cx, responsePromise));
+  if (!resolve) {
+    return false;
+  }
+  return JS::AddPromiseReactions(cx, resolve, onResp, onRej);
+}
+#endif  // __EMSCRIPTEN__
+
 static bool WebAssembly_instantiate(JSContext* cx, unsigned argc, Value* vp) {
   if (!EnsurePromiseSupport(cx)) {
     return false;
@@ -5143,6 +6527,60 @@ static bool WebAssembly_instantiate(JSContext* cx, unsigned argc, Value* vp) {
                           &featureOptions)) {
     return RejectWithPendingException(cx, promise, callArgs);
   }
+
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseInterp()) {
+    RootedObject imod(cx);
+    bool wasModule = wasm::interp::IsModuleObject(firstArg);
+    if (wasModule) {
+      imod = firstArg;
+    } else {
+      imod = InterpCompileArg(cx, firstArg);
+      if (!imod) {
+        return RejectWithPendingException(cx, promise, callArgs);
+      }
+    }
+    RootedObject instanceObj(
+        cx, wasm::interp::InstantiateModuleObject(cx, imod, importObj));
+    if (!instanceObj) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    RootedValue result(cx);
+    if (wasModule) {
+      result.setObject(*instanceObj);
+    } else {
+      RootedObject resultObj(cx, JS_NewPlainObject(cx));
+      if (!resultObj) {
+        return RejectWithPendingException(cx, promise, callArgs);
+      }
+      RootedValue v(cx, ObjectValue(*imod));
+      if (!JS_DefineProperty(cx, resultObj, "module", v, JSPROP_ENUMERATE)) {
+        return RejectWithPendingException(cx, promise, callArgs);
+      }
+      v.setObject(*instanceObj);
+      if (!JS_DefineProperty(cx, resultObj, "instance", v, JSPROP_ENUMERATE)) {
+        return RejectWithPendingException(cx, promise, callArgs);
+      }
+      result.setObject(*resultObj);
+    }
+    if (!PromiseObject::resolve(cx, promise, result)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    callArgs.rval().setObject(*promise);
+    return true;
+  }
+  if (wasm::UseHostPassthrough()) {
+    RootedValue result(cx);
+    if (!HostPassthroughInstantiate(cx, firstArg, importObj, &result)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    if (!PromiseObject::resolve(cx, promise, result)) {
+      return RejectWithPendingException(cx, promise, callArgs);
+    }
+    callArgs.rval().setObject(*promise);
+    return true;
+  }
+#endif
 
   Rooted<WasmModuleObject*> moduleObj(
       cx, firstArg->maybeUnwrapIf<WasmModuleObject>());
@@ -5813,6 +7251,16 @@ static bool WebAssembly_compileStreaming(JSContext* cx, unsigned argc,
 
   Rooted<Value> responsePromise(cx, callArgs.get(0));
   Rooted<Value> featureOptions(cx, callArgs.get(1));
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseHostPassthrough() || wasm::UseInterp()) {
+    if (!HostStreamingInstantiate(cx, responsePromise, nullptr,
+                                  /*instantiate*/ false, resultPromise)) {
+      return RejectWithPendingException(cx, resultPromise, callArgs);
+    }
+    callArgs.rval().setObject(*resultPromise);
+    return true;
+  }
+#endif
   if (!ResolveResponse(cx, responsePromise, featureOptions, resultPromise)) {
     return RejectWithPendingException(cx, resultPromise, callArgs);
   }
@@ -5862,6 +7310,16 @@ static bool WebAssembly_instantiateStreaming(JSContext* cx, unsigned argc,
   }
   Rooted<Value> responsePromise(cx, ObjectValue(*firstArg.get()));
 
+#if defined(__EMSCRIPTEN__)
+  if (wasm::UseHostPassthrough() || wasm::UseInterp()) {
+    if (!HostStreamingInstantiate(cx, responsePromise, importObj,
+                                  /*instantiate*/ true, resultPromise)) {
+      return RejectWithPendingException(cx, resultPromise, callArgs);
+    }
+    callArgs.rval().setObject(*resultPromise);
+    return true;
+  }
+#endif
   if (!ResolveResponse(cx, responsePromise, featureOptions, resultPromise, true,
                        importObj)) {
     return RejectWithPendingException(cx, resultPromise, callArgs);
@@ -6049,6 +7507,28 @@ static bool WebAssemblyDefineConstructor(JSContext* cx,
   return DefineDataProperty(cx, wasm, id, ctorValue, 0);
 }
 
+#if defined(__EMSCRIPTEN__)
+// Non-suspending JSPI stubs for the in-process interpreter. Real JSPI needs a
+// compiler for stack switching (absent here), but content such as a nested
+// gecko.js constructs `new WebAssembly.Suspending(fn)` and calls
+// `WebAssembly.promising(fn)` at load time. Both stubs just return their
+// argument: a Suspending wraps to the raw import (called normally), and a
+// promising export is awaited -- `await` on a synchronous (non-promise) result
+// is a no-op. This lets nested glue load + instantiate; true suspension (e.g.
+// yielding the engine main loop) is a separate, larger task.
+static bool InterpJspiIdentity(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (args.length() < 1 || !IsCallable(args.get(0))) {
+    JS_ReportErrorASCII(cx,
+                        "WebAssembly.Suspending/promising: argument must be a "
+                        "function");
+    return false;
+  }
+  args.rval().set(args.get(0));
+  return true;
+}
+#endif
+
 static bool WebAssemblyClassFinish(JSContext* cx, HandleObject object,
                                    HandleObject proto) {
   Handle<WasmNamespaceObject*> wasm = object.as<WasmNamespaceObject>();
@@ -6069,6 +7549,15 @@ static bool WebAssemblyClassFinish(JSContext* cx, HandleObject object,
   RootedValue ctorValue(cx);
   RootedId id(cx);
   for (const auto& entry : entries) {
+#if defined(__EMSCRIPTEN__)
+    // WebAssembly.Function (type reflection) needs a JIT backend to build its
+    // call trampoline; under the in-process interpreter it has none and throws
+    // OOM on construction. Omit it so emscripten's addFunction falls back to
+    // the module-build path (which the interpreter handles).
+    if (entry.key == JSProto_WasmFunction && wasm::UseInterp()) {
+      continue;
+    }
+#endif
     if (!WebAssemblyDefineConstructor(cx, wasm, entry, &ctorValue, &id)) {
       return false;
     }
@@ -6148,6 +7637,27 @@ static bool WebAssemblyClassFinish(JSContext* cx, HandleObject object,
   if (MozIntGemmAvailable(cx) &&
       !JS_DefineFunctions(cx, wasm, WebAssembly_mozIntGemm_methods)) {
     return false;
+  }
+#endif
+
+#if defined(__EMSCRIPTEN__)
+  // Install non-suspending JSPI stubs when real JSPI is unavailable (the
+  // interpreter has no compiler for stack switching) so nested gecko.js content
+  // that uses WebAssembly.Suspending/promising can load + instantiate.
+  if (wasm::UseInterp() && !JSPromiseIntegrationAvailable(cx)) {
+    JSFunction* suspCtor =
+        JS_NewFunction(cx, InterpJspiIdentity, 1, JSFUN_CONSTRUCTOR, "Suspending");
+    if (!suspCtor) {
+      return false;
+    }
+    RootedValue suspVal(cx, ObjectValue(*JS_GetFunctionObject(suspCtor)));
+    if (!JS_DefineProperty(cx, wasm, "Suspending", suspVal, JSPROP_ENUMERATE)) {
+      return false;
+    }
+    if (!JS_DefineFunction(cx, wasm, "promising", InterpJspiIdentity, 1,
+                           JSPROP_ENUMERATE)) {
+      return false;
+    }
   }
 #endif
 

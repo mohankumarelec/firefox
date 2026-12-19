@@ -585,6 +585,70 @@ class MWasmNeg : public MUnaryInstruction, public NoTypePolicy::Data {
   ALLOW_CLONE(MWasmNeg)
 };
 
+// reused-Ion (WJ JIT) non-inlined call. `callee` is the i64 boxed callee Value;
+// args/this are marshalled into gWJScratch by preceding stores; argc is baked.
+// The WJ backend hand-emits the call (wjhelp(WJH_IONCALL) or call_indirect) +
+// deopt check + result load. An effectful barrier (setGuard + Store(Any)) so the
+// optimizer never reorders/eliminates it or moves it past the arg-marshal stores.
+// Not lowered by the normal Ion backend (WJ has no LIR backend).
+class MWJIonCall : public MUnaryInstruction, public NoTypePolicy::Data {
+  uint32_t argc_;
+  uint32_t methName_ = 0;  // 0: IONCALL (callee operand). nonzero: METHCALL
+                           // (dynamic recv[name]; this low32 is the PropertyName*;
+                           // the callee operand is then an unused dummy).
+  uint32_t propSite_ = 0;  // nonzero: GETPROP-helper mode. The operand is the
+                           // boxed receiver; lowering stores it to gWJHelpA and
+                           // calls wjhelp(WJH_GETPROP, propSite_) -- a generic
+                           // property load that NEVER deopt-restarts the caller.
+  bool construct_ = false;  // true: `new callee(args)` -> wjhelp(WJH_CONSTRUCT)
+                            // (callee operand -> gWJHelpA, args in gWJScratch).
+  uint32_t setPropSite_ = 0;  // nonzero: SETPROP-helper. operand = boxed receiver
+                              // -> gWJHelpA; val pre-stored to gWJHelpB by the
+                              // builder; wjhelp(WJH_SETPROP, setPropSite_).
+  bool postBarrier_ = false;  // true: GC post-write barrier. operand = boxed
+                              // receiver -> gWJHelpA; stored value pre-stored to
+                              // gWJHelpB by the builder; wjhelp(WJH_POSTBARRIER, 0).
+                              // No result; never deopts.
+  uint32_t newObjectSite_ = 0;  // nonzero: NewObject/NewInit SLOW path -- no operand;
+                                // wjhelp(WJH_NEWOBJECT, site) -> object Value result.
+  uint32_t newArraySite_ = 0;   // nonzero: NewArray SLOW path -- no operand;
+                                // wjhelp(WJH_NEWARRAY, site) -> array Value result.
+  uint32_t arithHelper_ = 0;    // nonzero: boxed binary-arith helper (the WJH_* kind,
+                                // +1 so 0 means unset). operand = boxed lhs -> gWJHelpA;
+                                // boxed rhs pre-stored to gWJHelpB by the builder.
+                                // wjhelp(kind) -> boxed Value result (e.g. string concat).
+  MWJIonCall(MDefinition* callee, uint32_t argc)
+      : MUnaryInstruction(classOpcode, callee), argc_(argc) {
+    setResultType(MIRType::Int64);
+    setGuard();
+  }
+
+ public:
+  INSTRUCTION_HEADER(WJIonCall)
+  TRIVIAL_NEW_WRAPPERS
+  NAMED_OPERANDS((0, callee))
+  uint32_t argc() const { return argc_; }
+  uint32_t methName() const { return methName_; }
+  void setMethName(uint32_t n) { methName_ = n; }
+  uint32_t propSite() const { return propSite_; }
+  void setPropSite(uint32_t s) { propSite_ = s; }
+  bool isConstruct() const { return construct_; }
+  void setConstruct() { construct_ = true; }
+  uint32_t setPropSite() const { return setPropSite_; }
+  void setSetPropSite(uint32_t s) { setPropSite_ = s; }
+  bool isPostBarrier() const { return postBarrier_; }
+  void setPostBarrier() { postBarrier_ = true; }
+  uint32_t newObjectSite() const { return newObjectSite_; }
+  void setNewObjectSite(uint32_t s) { newObjectSite_ = s; }
+  uint32_t newArraySite() const { return newArraySite_; }
+  void setNewArraySite(uint32_t s) { newArraySite_ = s; }
+  uint32_t arithHelper() const { return arithHelper_; }
+  void setArithHelper(uint32_t kindPlus1) { arithHelper_ = kindPlus1; }
+  AliasSet getAliasSet() const override {
+    return AliasSet::Store(AliasSet::Any);
+  }
+};
+
 // Machine-level bitwise AND/OR/XOR, avoiding all JS-level complexity embodied
 // in MBinaryBitwiseInstruction.
 class MWasmBinaryBitwise : public MBinaryInstruction,

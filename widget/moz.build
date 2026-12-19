@@ -255,6 +255,7 @@ UNIFIED_SOURCES += [
     "IMEData.cpp",
     "InProcessCompositorWidget.cpp",
     "InputData.cpp",
+    "MediaKeysEventSourceFactory.cpp",
     "NativeMenu.cpp",
     "nsAutoRollup.cpp",
     "nsBaseAppShell.cpp",
@@ -346,7 +347,7 @@ if toolkit in {"gtk", "cocoa", "windows"}:
         "nsBaseColorPicker.cpp",
     ]
 
-if toolkit in ("gtk", "windows", "cocoa", "uikit", "android"):
+if toolkit in ("gtk", "windows", "cocoa", "uikit", "android", "headless"):
     UNIFIED_SOURCES += [
         "nsNativeTheme.cpp",
     ]

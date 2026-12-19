@@ -405,6 +405,21 @@ static void AssertExceptionResult(JSContext* cx) {
 #ifdef _MSC_VER
 #  pragma optimize("g", off)
 #endif
+#if defined(__EMSCRIPTEN__)
+namespace js {
+namespace wasm {
+extern bool WasmJitObserveCall(JSScript* script);
+extern int WasmJitRunCall(JSScript* script, uint64_t thisBits,
+                          const JS::Value* argv, uint32_t argc,
+                          JSObject* envChain, uint64_t* retBits);
+// The boxed RUNTIME callee, published before every JIT entry so compiled code
+// can root it for MCallee (closures sharing a script differ from the canonical
+// function; see WasmJitBackend.cpp usesCallee).
+extern uint64_t gWJCallCallee;
+}  // namespace wasm
+}  // namespace js
+#endif
+
 bool js::RunScript(JSContext* cx, RunState& state) {
   AutoCheckRecursionLimit recursion(cx);
   if (!recursion.check(cx)) {
@@ -2021,6 +2036,16 @@ bool MOZ_NEVER_INLINE JS_HAZ_JSNATIVE_CALLER js::Interpret(JSContext* cx,
     CASE(LoopHead) {
       COUNT_COVERAGE();
 
+#if defined(__EMSCRIPTEN__)
+      // JS->wasm JIT: with the native baseline interpreter disabled, the block below
+      // never runs, so loop back-edges never bump warm-up -- leaving hot OUTER-LOOP
+      // functions (richards Scheduler.schedule: called few times, loops heavily) stuck
+      // in the interpreter, never observed for wasm compilation. Count them here.
+      if (!jit::IsBaselineInterpreterEnabled()) {
+        script->incWarmUpCounter();
+      }
+#endif
+
       // Attempt on-stack replacement into the Baseline Interpreter.
       if (jit::IsBaselineInterpreterEnabled()) {
         script->incWarmUpCounter();
@@ -3251,6 +3276,38 @@ bool MOZ_NEVER_INLINE JS_HAZ_JSNATIVE_CALLER js::Interpret(JSContext* cx,
 
       JSFunction* maybeFun;
       bool isFunction = IsFunctionObject(args.calleev(), &maybeFun);
+
+#if defined(__EMSCRIPTEN__)
+      // JS->wasm JIT: count this call and, once the callee is hot + lowered to
+      // wasm and called with numeric args, run the host-JITed wasm directly (set
+      // the return value + advance past the call). Placed in the same scope as
+      // the slow-path dispatch below so the computed goto is legal. Falls through
+      // to the normal interpreter path otherwise.
+      if (isFunction && !construct && maybeFun->isInterpreted() &&
+          maybeFun->baseScript() && maybeFun->baseScript()->hasBytecode()) {
+        JSScript* wjScript = maybeFun->baseScript()->asJSScript();
+        // Warmup-gate: only hot scripts pay for the (cross-TU) observe/compile
+        // machinery -- the millions of cold/non-loop calls on a real page just do
+        // this cheap inline counter check and fall through. Threshold 100->10 to
+        // match PBL: a hot OUTER-LOOP function (richards Scheduler.schedule) is called
+        // few times but loops heavily; combined with LoopHead warm-up counting below,
+        // it now accumulates enough warm-up to be observed for compilation.
+        if (wjScript->getWarmUpCount() >= 10 &&
+            js::wasm::WasmJitObserveCall(wjScript)) {
+          uint64_t wbits;
+          js::wasm::gWJCallCallee = ObjectValue(*maybeFun).asRawBits();
+          int wjr = js::wasm::WasmJitRunCall(wjScript, args.thisv().asRawBits(),
+                                             args.array(), args.length(),
+                                             maybeFun->environment(), &wbits);
+          if (wjr == 2) goto error;  // Mode VS helper threw: propagate
+          if (wjr == 1) {
+            args.rval().set(Value::fromRawBits(wbits));
+            REGS.sp = args.spAfterCall();
+            ADVANCE_AND_DISPATCH(JSOpLength_Call);
+          }
+        }
+      }
+#endif
 
       // Use the slow path if the callee is not an interpreted function, if we
       // have to throw an exception, or if we might have to invoke the

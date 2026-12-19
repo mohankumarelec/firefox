@@ -37,6 +37,7 @@
 #include "jit/JitFrames.h"
 #include "jit/JitScript.h"
 #include "jit/JSJitFrameIter.h"
+#include "jit/TrialInlining.h"
 #include "jit/VMFunctions.h"
 #include "proxy/DeadObjectProxy.h"
 #include "proxy/DOMProxy.h"
@@ -66,6 +67,27 @@
 #include "vm/Interpreter-inl.h"
 #include "vm/JSScript-inl.h"
 #include "vm/PlainObject-inl.h"
+#include "vm/Realm-inl.h"  // js::AutoRealm (JS->wasm JIT Phase F resume realm entry)
+
+#if defined(__EMSCRIPTEN__)
+namespace js {
+namespace wasm {
+// JS->wasm JIT hooks (defined in wasm/WasmJS.cpp). ObserveCall counts calls and
+// compiles hot numeric functions, returning true once a wasm version exists (the
+// caller then misses the PBL fast path so the call goes through the IC). RunCall
+// runs that wasm version from the IC when the args are numbers.
+extern bool WasmJitObserveCall(JSScript* script);
+extern int WasmJitPreCall(JSScript* script);  // 0=no-jit 1=compiled 2=may-compile
+extern int WasmJitRunCall(JSScript* script, uint64_t thisBits,
+                          const JS::Value* args, uint32_t argc,
+                          JSObject* envChain, uint64_t* retBits);
+// Boxed RUNTIME callee for the JIT entry (MCallee rooting; see WasmJitBackend.cpp).
+extern uint64_t gWJCallCallee;
+extern uint32_t gWJExitFPLastSite;  // task #60 exitFP setter tracer
+extern uint32_t gWJExitFPSetCount;
+}  // namespace wasm
+}  // namespace js
+#endif
 
 namespace js {
 namespace pbl {
@@ -97,6 +119,53 @@ using namespace js::jit;
 // in PortableBaselineInterpret.h for more). This is currently a
 // constant, but may become configurable in the future.
 static const bool kHybridICsInterp = PBL_HYBRID_ICS_DEFAULT;
+
+// JS->wasm JIT deopt resume: the correct runtime enclosing environment for the
+// frame being resumed (set by WasmJitResumeViaPBL right before re-entering PBL,
+// consumed by the function prologue). Avoids the canonical
+// script->function()->environment() being used for a re-instantiated closure.
+// Single-threaded shell; cleared on consume so nested frames don't inherit it.
+static JSObject* gPBLResumeEnclosingEnv = nullptr;
+// GECKO_WJ_EXITFPDBG=<decimal addr>: print every setter that installs the target
+// exitFP value (task #60: the zeal crash's stale exitFP is address-deterministic).
+static inline void WJExitFPDbg(int siteId, void* v) {
+  static const char* e = getenv("GECKO_WJ_EXITFPDBG");
+  static uintptr_t target = e ? strtoul(e, nullptr, 0) : 0;
+  if (MOZ_UNLIKELY(target != 0) && uintptr_t(v) == target) {
+    js::wasm::gWJExitFPLastSite = uint32_t(siteId);
+    js::wasm::gWJExitFPSetCount++;
+  }
+}
+// GECKO_WJ_RESUMETRACE=<n>: trace the first n ops of the FIRST JIT-deopt-resumed
+// frame (op name + pc offset + stack top) -- diagnosing resume misexecution.
+static int gPBLWJResumeTraceN = 0;
+// When true, the resumed frame was pushed with the CAPTURED deopt-time frame env
+// (gWJResumeEnvPtr -- the actual env at the deopt, including any own CallObject
+// the JIT already created/populated). The prologue must KEEP it and NOT re-run
+// InitFunctionEnvironmentObjects (which would discard live mid-function env state
+// -> navier wrong values). Cleared on consume.
+static bool gPBLResumeKeepEnv = false;
+// JS->wasm JIT try/catch: when true, the deopt resume is due to an exception thrown
+// inside a try region of a JIT'd function (signalled at an in-try call's intact
+// flag-check, NOT via lossy wasm-EH unwinding). After reconstructing the frame at the
+// throwing pc (exception already pending on cx), jump straight to the exception handler
+// (`goto error` -> HandleException), which walks the frame's trynotes and runs the
+// catch/finally in PBL (Warp skips catch blocks, so the JIT cannot run them). No
+// re-execution of the throwing op. Cleared on consume.
+static bool gPBLResumeInError = false;
+// Cross-wasm-boundary EXCEPTION UNWIND carry. When a resumed (nested) PBI
+// returns Unwind/UnwindError whose target frame lies in an OUTER PBI
+// activation (HandleException already found the catch in the SHARED portable
+// stack, prepared the target frame's pc/stack, and consumed the pending
+// exception), the intermediate wasm frames can only propagate a flag -- the
+// unwind TARGET must be carried here so the outer PBI's call-into-JIT site
+// can continue its own unwind chain instead of erroring with no exception.
+static bool gPBLUnwinding = false;
+static void* gPBLUnwindFP = nullptr;
+static void* gPBLUnwindSP = nullptr;
+static JS::Value gPBLUnwindExc;
+static JS::Value gPBLUnwindExcStack;
+static bool gPBLUnwindHaveExc = false;
 
 // Whether to compile interpreter dispatch loops using computed gotos
 // or direct switches.
@@ -410,6 +479,7 @@ class VMFrame {
   Stack& stack;
   StackVal* exitFP;
   void* prevSavedStack;
+  uint8_t* prevExitFP;
 
  public:
   VMFrame(VMFrameManager& mgr, Stack& stack_, StackVal* sp)
@@ -418,7 +488,16 @@ class VMFrame {
     if (!exitFP) {
       return;
     }
+    // Save + RESTORE (dtor) the previous exitFP: leaving it pointing at this
+    // POPPED frame was benign in pure PBL (a GC can only happen inside some
+    // VMFrame, which re-sets it) but fatal with the JS->wasm JIT, whose compile/
+    // helper paths GC outside any VMFrame -- the stale exitFP then points at
+    // reused stack holding boxed values and TraceJitFrames walks garbage (the
+    // GCZeal deep-chain crash, task #60). Restoring keeps the invariant
+    // "exitFP always points at a live frame (the enclosing VMFrame's)".
+    prevExitFP = cx->activation()->asJit()->jsExitFP();
     cx->activation()->asJit()->setJSExitFP(reinterpret_cast<uint8_t*>(exitFP));
+    WJExitFPDbg(1, exitFP);
     prevSavedStack = cx->portableBaselineStack().top;
     cx->portableBaselineStack().top = reinterpret_cast<void*>(spBelowFrame());
   }
@@ -431,6 +510,7 @@ class VMFrame {
   ~VMFrame() {
     stack.popExitFrame(exitFP);
     cx->portableBaselineStack().top = prevSavedStack;
+    cx->activation()->asJit()->setJSExitFP(prevExitFP);
   }
 
   JSContext* getCx() const { return cx; }
@@ -884,6 +964,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
   }
 
     ICCacheIRStub* cstub = stub->toCacheIRStub();
+    // Count optimized-stub executions (the baseline JIT does this in generated
+    // code; PBL otherwise leaves it 0). Trial inlining gates on this count, so
+    // without it inlining either never fires or must use an unsound 0 threshold.
+    cstub->incrementEnteredCount();
     const CacheIRStubInfo* stubInfo = cstub->stubInfo();
     CacheIRReader cacheIRReader(stubInfo);
     uint64_t retValue = 0;
@@ -2373,6 +2457,14 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
             // We *also* need an exit frame (the native baseline
             // execution would invoke a trampoline here).
             StackVal* trampolinePrevFP = ctx.stack.fp;
+            // Save + RESTORE jsExitFP around the native call: leaving it pointing
+            // at this popped trampoline frame is harmless in pure PBL (GCs only
+            // happen inside VMFrames, which re-set it) but FATAL once JS->wasm JIT
+            // helpers GC OUTSIDE any VMFrame -- the stale exitFP then points at
+            // reused stack holding boxed values and TraceJitFrames walks garbage
+            // (the GCZeal deep-chain crash, task #60).
+            uint8_t* trampolinePrevExitFP =
+                cx.getCx()->activation()->asJit()->jsExitFP();
             PUSHNATIVE(StackValNative(nullptr));  // fake return address.
             PUSHNATIVE(StackValNative(ctx.stack.fp));
             ctx.stack.fp = sp;
@@ -2381,6 +2473,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
                                                 : ExitFrameType::CallNative)));
             cx.getCx()->activation()->asJit()->setJSExitFP(
                 reinterpret_cast<uint8_t*>(ctx.stack.fp));
+            WJExitFPDbg(2, ctx.stack.fp);
             cx.getCx()->portableBaselineStack().top =
                 reinterpret_cast<void*>(sp);
 
@@ -2390,6 +2483,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
             bool success = native(cx, argc, args);
 
             ctx.stack.fp = trampolinePrevFP;
+            cx.getCx()->activation()->asJit()->setJSExitFP(trampolinePrevExitFP);
             POPNNATIVE(4);
 
             if (!success) {
@@ -2398,30 +2492,103 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
             }
             retValue = args[0].asRawBits();
           } else {
-            TRACE_PRINTF("pushing callee: %p\n", callee);
-            PUSHNATIVE(
-                StackValNative(CalleeToToken(callee, flags.isConstructing())));
-
-            PUSHNATIVE(StackValNative(
-                MakeFrameDescriptorForJitCall(FrameType::BaselineStub, argc)));
-
             JSScript* script = callee->nonLazyScript();
-            jsbytecode* pc = script->code();
-            ImmutableScriptData* isd = script->immutableScriptData();
-            PBIResult result;
-            Value ret;
-            result = PortableBaselineInterpret<false, kHybridICsInterp>(
-                cx, ctx.state, ctx.stack, sp,
-                /* envChain = */ nullptr, &ret, pc, isd, nullptr, nullptr,
-                nullptr, PBIResult::Ok);
-            if (result != PBIResult::Ok) {
-              ctx.error = result;
+#if defined(__EMSCRIPTEN__)
+            // JS->wasm JIT: if this callee was lowered to wasm and the args are
+            // numbers, run the host-JITed wasm instead of recursing into PBL.
+            // CRITICAL: run the wasm BEFORE pushing the BaselineStub call frame.
+            // A half-pushed call frame (callee token + descriptor with no
+            // BaselineFrame on top) left on the PBL stack while the host wasm
+            // re-enters gecko (wjhelp -> js::Call) makes a nursery GC walk an
+            // inconsistent frame chain -> OOB in TraceJitExitFrame. Pushing it only
+            // on the actual recursion path keeps the stack consistent during the
+            // wasm re-entry. (Was: pushed unconditionally -> deltablue crash when
+            // call-heavy fns recompiled to Mode VS built deep re-entrant chains.)
+            //
+            // ALSO CRITICAL: a Mode VS wasm callee can re-enter gecko (wjhelp ->
+            // JS::Call / a getter) which spins up a NEW PortableBaselineInterpret
+            // whose Stack starts at portableBaselineStack().top and which a GC will
+            // frame-walk. Establish a CallNative-style exit frame around the wasm
+            // call (exactly like the isNative path above) so: (a) top points BELOW
+            // the live frame -> re-entrant interpreter doesn't overwrite it, and
+            // (b) the JIT exit-frame chain is consistent for TraceJitFrames. Fully
+            // save/restore so both wjr paths (use-result / fall-to-recursion) see a
+            // pristine stack. The descriptor+exit-frame pair is what keeps this from
+            // being the orphan BaselineStub frame that the old code crashed on.
+            uint64_t wbits;
+            int wjr;
+            if (flags.isConstructing()) {
+              wjr = 0;
+            } else {
+              StackVal* savedFP = ctx.stack.fp;
+              void* savedTop = cx.getCx()->portableBaselineStack().top;
+              uint8_t* savedExitFP =
+                  cx.getCx()->activation()->asJit()->jsExitFP();
+              PUSHNATIVE(StackValNative(argc));
+              PUSHNATIVE(
+                  StackValNative(MakeFrameDescriptor(FrameType::BaselineStub)));
+              PUSHNATIVE(StackValNative(nullptr));  // fake return address
+              PUSHNATIVE(StackValNative(savedFP));
+              ctx.stack.fp = sp;
+              PUSHNATIVE(StackValNative(uint32_t(ExitFrameType::CallNative)));
+              cx.getCx()->activation()->asJit()->setJSExitFP(
+                  reinterpret_cast<uint8_t*>(ctx.stack.fp));
+              WJExitFPDbg(3, ctx.stack.fp);
+              cx.getCx()->portableBaselineStack().top =
+                  reinterpret_cast<void*>(sp);
+              js::wasm::gWJCallCallee = ObjectValue(*callee).asRawBits();
+              wjr = js::wasm::WasmJitRunCall(script, args[0].asRawBits(),
+                                             args + 1, argc,
+                                             callee->environment(), &wbits);
+              ctx.stack.fp = savedFP;
+              cx.getCx()->portableBaselineStack().top = savedTop;
+              cx.getCx()->activation()->asJit()->setJSExitFP(savedExitFP);
+              POPNNATIVE(5);
+            }
+            if (wjr == 2) {  // Mode VS helper threw: propagate, do not re-run
+              if (gPBLUnwinding) {
+                // A cross-boundary exception unwind (catch target in THIS or an
+                // outer PBI activation, prepared by the inner HandleException):
+                // continue the unwind chain with the carried target instead of
+                // erroring with no pending exception.
+                gPBLUnwinding = false;
+                ctx.stack.unwindingFP = reinterpret_cast<StackVal*>(gPBLUnwindFP);
+                ctx.stack.unwindingSP = reinterpret_cast<StackVal*>(gPBLUnwindSP);
+                ctx.error = PBIResult::UnwindError;
+                return IC_ERROR_SENTINEL();
+              }
+              ctx.error = PBIResult::Error;
               return IC_ERROR_SENTINEL();
             }
-            if (flags.isConstructing() && !ret.isObject()) {
-              ret = args[0];
+            if (wjr == 1) {
+              retValue = wbits;
+            } else
+#endif
+            {
+              TRACE_PRINTF("pushing callee: %p\n", callee);
+              PUSHNATIVE(
+                  StackValNative(CalleeToToken(callee, flags.isConstructing())));
+
+              PUSHNATIVE(StackValNative(
+                  MakeFrameDescriptorForJitCall(FrameType::BaselineStub, argc)));
+
+              jsbytecode* pc = script->code();
+              ImmutableScriptData* isd = script->immutableScriptData();
+              PBIResult result;
+              Value ret;
+              result = PortableBaselineInterpret<false, kHybridICsInterp>(
+                  cx, ctx.state, ctx.stack, sp,
+                  /* envChain = */ nullptr, &ret, pc, isd, nullptr, nullptr,
+                  nullptr, PBIResult::Ok);
+              if (result != PBIResult::Ok) {
+                ctx.error = result;
+                return IC_ERROR_SENTINEL();
+              }
+              if (flags.isConstructing() && !ret.isObject()) {
+                ret = args[0];
+              }
+              retValue = ret.asRawBits();
             }
-            retValue = ret.asRawBits();
           }
         }
 
@@ -3798,8 +3965,13 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           FAIL_IC();
         }
         double result = std::floor(input);
-        int32_t intResult = int32_t(result);
-        if (double(intResult) != result) {
+        // NB: use NumberEqualsInt32, NOT `int32_t(result)` + `double(...) != result`:
+        // (int32_t)double is UB for out-of-int32-range doubles, and the compiler
+        // optimizes the round-trip check to `result != result` (false) assuming the
+        // cast is in-range -> the guard never fires and the wasm-saturated value
+        // (INT32_MAX for e.g. floor(9e11)) is wrongly returned instead of bailing.
+        int32_t intResult;
+        if (!mozilla::NumberEqualsInt32(result, &intResult)) {
           FAIL_IC();
         }
         retValue = Int32Value(intResult).asRawBits();
@@ -3814,8 +3986,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           FAIL_IC();
         }
         double result = std::ceil(input);
-        int32_t intResult = int32_t(result);
-        if (double(intResult) != result) {
+        int32_t intResult;  // see MathFloorToInt32Result: avoid UB (int32_t)double cast
+        if (!mozilla::NumberEqualsInt32(result, &intResult)) {
           FAIL_IC();
         }
         retValue = Int32Value(intResult).asRawBits();
@@ -3826,12 +3998,15 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       CACHEOP_CASE(MathTruncToInt32Result) {
         NumberOperandId inputId = cacheIRReader.numberOperandId();
         double input = READ_VALUE_REG(inputId.id()).toNumber();
-        if (input == 0.0 && std::signbit(input)) {
+        // trunc(x) yields -0 for x in ]-1, -0] (like ceil), which is not
+        // representable as int32 -- bail so the site falls back to the
+        // double-returning stub. Narrower `input == 0.0` misses trunc(-0.1)=-0.
+        if (input > -1.0 && std::signbit(input)) {
           FAIL_IC();
         }
         double result = std::trunc(input);
-        int32_t intResult = int32_t(result);
-        if (double(intResult) != result) {
+        int32_t intResult;  // see MathFloorToInt32Result: avoid UB (int32_t)double cast
+        if (!mozilla::NumberEqualsInt32(result, &intResult)) {
           FAIL_IC();
         }
         retValue = Int32Value(intResult).asRawBits();
@@ -3845,8 +4020,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         if (input == 0.0 && std::signbit(input)) {
           FAIL_IC();
         }
-        int32_t intResult = int32_t(input);
-        if (double(intResult) != input) {
+        int32_t intResult;  // see MathFloorToInt32Result: avoid UB (int32_t)double cast
+        if (!mozilla::NumberEqualsInt32(input, &intResult)) {
           FAIL_IC();
         }
         retValue = Int32Value(intResult).asRawBits();
@@ -5793,16 +5968,34 @@ static EnvironmentObject& getEnvironmentFromCoordinate(
 #  define DEBUG_CHECK()
 #endif
 
+// GECKO_WJ_RESUMETRACE: per-op trace of the first JIT-deopt-resumed frame.
+// Compile-time gated (-DWJ_RTRACE, see DEBUGGING.md): the check would cost a
+// load+branch on EVERY interpreted op, and PBL is the tier-0 hot path.
+#ifdef WJ_RTRACE
+#  define WJ_RESUME_TRACE()                                                   \
+    if (MOZ_UNLIKELY(gPBLWJResumeTraceN > 0)) {                               \
+      gPBLWJResumeTraceN--;                                                   \
+      uint64_t topBits = sp[0].asUInt64();                                    \
+      fprintf(stderr, "[wj-rtrace] pc=%u %s sp0=%016llx\n",                   \
+              unsigned(pc - frame->script()->code()), js::CodeName(JSOp(*pc)),\
+              (unsigned long long)topBits);                                   \
+    }
+#else
+#  define WJ_RESUME_TRACE()
+#endif
+
 #define LABEL(op) (&&label_##op)
 #ifdef ENABLE_COMPUTED_GOTO_DISPATCH
 #  define CASE(op) label_##op:
-#  define DISPATCH() \
-    DEBUG_CHECK();   \
+#  define DISPATCH()  \
+    DEBUG_CHECK();    \
+    WJ_RESUME_TRACE() \
     goto* addresses[*pc]
 #else
 #  define CASE(op) label_##op : case JSOp::op:
-#  define DISPATCH() \
-    DEBUG_CHECK();   \
+#  define DISPATCH()  \
+    DEBUG_CHECK();    \
+    WJ_RESUME_TRACE() \
     goto dispatch
 #endif
 
@@ -5859,6 +6052,40 @@ static EnvironmentObject& getEnvironmentFromCoordinate(
 
 #define NEXT_IC() icEntry++
 
+// JS->wasm JIT (Warp) needs CacheIR type feedback, but PBL's inline int/number
+// arith & compare fast-paths bypass the IC, leaving it cold so Warp bails. Gate
+// each fast-path on an optimized stub already existing: until one does, fall
+// through to the IC (which attaches it on first execution); after, fast-path as
+// before. Self-limiting (one IC execution per site), no stranding, and both
+// jit-on/off arms behave identically so timings stay comparable.
+#if defined(__EMSCRIPTEN__)
+#  define WJ_ICWARM(entry) (!(entry)->firstStub()->isFallback())
+// WJ_DBLWARM: the arith IC has a 2nd optimized stub (i.e. it has been enriched
+// beyond the first/Int32 stub -- arith stubs are type-specialized so a 2nd stub
+// means the double case is covered). Used so the HybridICs inline-double fast-path
+// only bypasses the IC fallback ONCE the IC actually has the double stub. Before
+// that, a double op routes through the fallback to ATTACH the double stub -- without
+// this, an IC warmed on int32 then fed doubles (cdjs's Vector3D math: integer coords
+// at warmup, fractional later) never records the double type, so WarpOracle keeps
+// re-typing the JIT'd arith Int32 and it deopt-storms forever (the type can't heal).
+#  define WJ_DBLWARM(entry)                                  \
+    (WJ_ICWARM(entry) && (entry)->firstStub()->maybeNext() && \
+     !(entry)->firstStub()->maybeNext()->isFallback())
+#else
+#  define WJ_ICWARM(entry) true
+#  define WJ_DBLWARM(entry) true
+#endif
+
+// Gate for the arith-IC double-enrichment fix (above). Default ON; set
+static MOZ_ALWAYS_INLINE bool WJArithEnrich() {
+  constexpr int v = 1;  // arith-IC double-enrichment is permanent
+  return v;
+}
+// Inline-double fast-path may bypass the IC fallback only once the double stub is
+// present; otherwise route through the IC so the fallback attaches it.
+#define WJ_DBL_INLINE_OK(entry) \
+  (WJArithEnrich() ? WJ_DBLWARM(entry) : WJ_ICWARM(entry))
+
 #define INVOKE_IC(kind, hasarg2)                                             \
   ctx.sp_ = sp;                                                              \
   frame->interpreterPC() = pc;                                               \
@@ -5896,7 +6123,9 @@ PBIResult PortableBaselineInterpret(
     JSContext* cx_, State& state, Stack& stack, StackVal* sp,
     JSObject* envChain, Value* ret, jsbytecode* pc, ImmutableScriptData* isd,
     jsbytecode* restartEntryPC, BaselineFrame* restartFrame,
-    StackVal* restartEntryFrame, PBIResult restartCode) {
+    StackVal* restartEntryFrame, PBIResult restartCode,
+    const uint64_t* osrLocals, uint32_t osrNLocals,
+    const uint64_t* osrStack, uint32_t osrStackDepth) {
 #define RESTART(code)                                                 \
   if (!IsRestart) {                                                   \
     TRACE_PRINTF("Restarting (code %d sp %p fp %p)\n", int(code), sp, \
@@ -5945,8 +6174,12 @@ PBIResult PortableBaselineInterpret(
     // Save the entry frame so that when unwinding, we know when to
     // return from this C++ frame.
     entryFrame = sp;
-    // Save the entry PC so that we can compute offsets locally.
-    entryPC = pc;
+    // Base for bytecode-offset computations (TableSwitch resumeOffsets are
+    // script-absolute). Must be the script's code start, NOT the entry pc: the
+    // JS->wasm JIT deopt-resume path enters at a non-zero pc, and entryPC = pc
+    // made every TableSwitch in the resumed frame jump pcOff bytes past its
+    // real target (the reloop-switch corruption family).
+    entryPC = frame->script()->code();
   }
 
   bool from_unwind = false;
@@ -5955,6 +6188,9 @@ PBIResult PortableBaselineInterpret(
 
   PBIResult ic_result = PBIResult::Ok;
   uint64_t ic_arg0 = 0, ic_arg1 = 0, ic_arg2 = 0, ic_ret = 0;
+  // JS->wasm JIT try/catch: declared here (before the IsRestart `goto ic_fail`) so that
+  // goto doesn't jump over its init; assigned after the frame/locals are seeded.
+  bool wjResumeInError = false;
 
   ICCtx ctx(cx_, frame, state, stack);
   auto* icEntries = frame->icScript()->icEntries();
@@ -5990,7 +6226,48 @@ PBIResult PortableBaselineInterpret(
   for (uint32_t i = 0; i < nfixed; i++) {
     sp[i] = StackVal(UndefinedValue());
   }
+  // JS->wasm JIT Phase F (deopt resume): when resuming a partially-executed Mode VS
+  // function in the interpreter at a non-zero pc, seed the fixed-slot locals with the
+  // values the wasm left in its frame (entering at `pc` skips the prologue that would
+  // otherwise initialize them). Inert (osrLocals == nullptr) on every normal entry.
+  if (osrLocals) {
+    uint32_t n = osrNLocals < nfixed ? osrNLocals : nfixed;
+    for (uint32_t i = 0; i < n; i++) {
+      // local i lives at unaliasedLocal(i) = valueSlot(i) = (Value*)frame-(i+1), which after
+      // `sp = frame; sp -= nfixed` is sp[nfixed-1-i] (the local order is reversed vs sp[]).
+      sp[nfixed - 1 - i] = StackVal(Value::fromRawBits(osrLocals[i]));
+    }
+  }
+  // JS->wasm JIT resume: also seed the expression stack (osrStack[0]=bottom ..
+  // [depth-1]=top) so we can resume mid-expression (e.g. a guard inside a
+  // GetProp, where the receiver is already on the stack). Inert when null.
+  if (osrStack) {
+    for (uint32_t i = 0; i < osrStackDepth; i++) {
+      PUSH(StackVal(Value::fromRawBits(osrStack[i])));
+    }
+  }
+  // JS->wasm JIT deopt resume: we enter at a NON-ZERO pc, but icEntry was
+  // initialized to icEntries[0] (the IC for the first IC-op of the function). The
+  // per-op IC machinery advances icEntry by NEXT_IC() in bytecode order, so resuming
+  // mid-function with icEntry at [0] MIS-ALIGNS every IC from here on: an op uses the
+  // IC of an earlier same-or-different op (e.g. a BitOr executing against a GetProp
+  // IC -> it does a property load and returns a slot value instead of computing the
+  // bitor -> silent wrong result). This is the root of the wrong answers on
+  // box2d/pdfjs/typescript/regexp. Align icEntry to the resume pc, exactly as the
+  // Baseline interpreter does on OSR (interpreterICEntryFromPCOffset returns the
+  // first ICEntry at/after the pc). Only on the JIT-resume path (osrLocals/osrStack).
+  if (osrLocals || osrStack) {
+    uint32_t resumePcOff = uint32_t(pc - frame->script()->code());
+    icEntry = frame->icScript()->interpreterICEntryFromPCOffset(resumePcOff);
+  }
   ret->setUndefined();
+
+  // JS->wasm JIT try/catch: capture the resume-in-error flag before any PUSH_EXIT_FRAME
+  // below (which runs C++/JS that could re-enter a resume and clobber the global). Only
+  // meaningful on the JIT-resume path. Acted on just before the dispatch loop. (Declared
+  // earlier so the IsRestart goto doesn't cross its init.)
+  wjResumeInError = (osrLocals || osrStack) && gPBLResumeInError;
+  gPBLResumeInError = false;
 
   // Check if we are being debugged, and set a flag in the frame if so. This
   // flag must be set before calling InitFunctionEnvironmentObjects.
@@ -6001,14 +6278,33 @@ PBIResult PortableBaselineInterpret(
 
   if (CalleeTokenIsFunction(frame->calleeToken())) {
     JSFunction* func = CalleeTokenToFunction(frame->calleeToken());
-    frame->setEnvironmentChain(func->environment());
-    if (func->needsFunctionEnvironmentObjects()) {
-      PUSH_EXIT_FRAME();
-      if (!js::InitFunctionEnvironmentObjects(cx, frame)) {
-        GOTO_ERROR();
+    // JS->wasm JIT deopt resume: the calleeToken is the CANONICAL script
+    // function, whose environment() is wrong/null for a re-instantiated closure.
+    // When the resume supplies the correct runtime enclosing env, use it as the
+    // base (then InitFunctionEnvironmentObjects builds the own CallObject from it,
+    // exactly like a normal call); otherwise fall back to func->environment().
+    JSObject* resumeEnclosingEnv = gPBLResumeEnclosingEnv;
+    bool keepEnv = gPBLResumeKeepEnv;
+    gPBLResumeEnclosingEnv = nullptr;  // consume: only the resumed frame uses it
+    gPBLResumeKeepEnv = false;
+    if (keepEnv) {
+      // Resume that captured the deopt-time frame env (pushed as envChain): keep
+      // it exactly -- it already holds the function's own CallObject (if any) with
+      // the live mid-function state. Re-creating would discard that state.
+    } else {
+      if (resumeEnclosingEnv) {
+        frame->setEnvironmentChain(resumeEnclosingEnv);
+      } else {
+        frame->setEnvironmentChain(func->environment());
       }
-      TRACE_PRINTF("callee is func %p; created environment object: %p\n", func,
-                   frame->environmentChain());
+      if (func->needsFunctionEnvironmentObjects()) {
+        PUSH_EXIT_FRAME();
+        if (!js::InitFunctionEnvironmentObjects(cx, frame)) {
+          GOTO_ERROR();
+        }
+        TRACE_PRINTF("callee is func %p; created environment object: %p\n", func,
+                     frame->environmentChain());
+      }
     }
   }
 
@@ -6043,6 +6339,16 @@ PBIResult PortableBaselineInterpret(
                sp, ctx.stack.fp, frame, frame->script(), pc);
   TRACE_PRINTF("nslots = %d nfixed = %d\n", int(frame->script()->nslots()),
                int(frame->script()->nfixed()));
+
+  // JS->wasm JIT try/catch: the resume is an exception thrown inside a try region of a
+  // JIT'd function (frame now reconstructed at the throwing pc, exception pending on cx).
+  // Hand off to the standard exception handler -> walks this frame's trynotes -> catch/
+  // finally (or propagates if uncovered).
+  if (wjResumeInError) {
+    frame->interpreterPC() = pc;
+    SYNCSP();
+    goto error;
+  }
 
   while (true) {
     DEBUG_CHECK();
@@ -6188,7 +6494,7 @@ PBIResult PortableBaselineInterpret(
       }
       CASE(Neg) {
         Value v = VIRTSP(0).asValue();
-        if (v.isInt32()) {
+        if (v.isInt32() && WJ_ICWARM(icEntry)) {
           int32_t i = v.toInt32();
           if (i != 0 && i != INT32_MIN) {
             VIRTSPWRITE(0, StackVal(Int32Value(-i)));
@@ -6196,7 +6502,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Neg);
           }
         }
-        if (v.isNumber()) {
+        if (v.isNumber() && WJ_ICWARM(icEntry)) {
           VIRTSPWRITE(0, StackVal(NumberValue(-v.toNumber())));
           NEXT_IC();
           END_OP(Neg);
@@ -6206,7 +6512,7 @@ PBIResult PortableBaselineInterpret(
 
       CASE(Inc) {
         Value v = VIRTSP(0).asValue();
-        if (v.isInt32()) {
+        if (v.isInt32() && WJ_ICWARM(icEntry)) {
           int32_t i = v.toInt32();
           if (i != INT32_MAX) {
             VIRTSPWRITE(0, StackVal(Int32Value(i + 1)));
@@ -6214,7 +6520,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Inc);
           }
         }
-        if (v.isNumber()) {
+        if (v.isNumber() && WJ_ICWARM(icEntry)) {
           VIRTSPWRITE(0, StackVal(NumberValue(v.toNumber() + 1)));
           NEXT_IC();
           END_OP(Inc);
@@ -6223,7 +6529,7 @@ PBIResult PortableBaselineInterpret(
       }
       CASE(Dec) {
         Value v = VIRTSP(0).asValue();
-        if (v.isInt32()) {
+        if (v.isInt32() && WJ_ICWARM(icEntry)) {
           int32_t i = v.toInt32();
           if (i != INT32_MIN) {
             VIRTSPWRITE(0, StackVal(Int32Value(i - 1)));
@@ -6231,7 +6537,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Dec);
           }
         }
-        if (v.isNumber()) {
+        if (v.isNumber() && WJ_ICWARM(icEntry)) {
           VIRTSPWRITE(0, StackVal(NumberValue(v.toNumber() - 1)));
           NEXT_IC();
           END_OP(Dec);
@@ -6241,7 +6547,7 @@ PBIResult PortableBaselineInterpret(
 
       CASE(BitNot) {
         Value v = VIRTSP(0).asValue();
-        if (v.isInt32()) {
+        if (v.isInt32() && WJ_ICWARM(icEntry)) {
           int32_t i = v.toInt32();
           VIRTSPWRITE(0, StackVal(Int32Value(~i)));
           NEXT_IC();
@@ -6251,9 +6557,9 @@ PBIResult PortableBaselineInterpret(
       }
 
       CASE(ToNumeric) {
-        if (VIRTSP(0).asValue().isNumeric()) {
+        if (VIRTSP(0).asValue().isNumeric() && WJ_ICWARM(icEntry)) {
           NEXT_IC();
-        } else if (HybridICs) {
+        } else if (HybridICs && WJ_ICWARM(icEntry)) {
           SYNCSP();
           MutableHandleValue val = SPHANDLEMUT(0);
           PUSH_EXIT_FRAME();
@@ -6262,6 +6568,8 @@ PBIResult PortableBaselineInterpret(
           }
           NEXT_IC();
         } else {
+          // Cold IC: route through the UnaryArith IC so it attaches a stub for
+          // the JS->wasm JIT (otherwise this op stays cold and Warp bails).
           goto generic_unary;
         }
         END_OP(ToNumeric);
@@ -6414,7 +6722,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int64_t lhs = v1.toInt32();
             int64_t rhs = v0.toInt32();
             int64_t result = lhs + rhs;
@@ -6425,7 +6733,7 @@ PBIResult PortableBaselineInterpret(
               END_OP(Add);
             }
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6433,7 +6741,13 @@ PBIResult PortableBaselineInterpret(
             NEXT_IC();
             END_OP(Add);
           }
-
+          // Numeric but cold: route through the IC so it attaches a stub (the
+          // JS->wasm JIT needs the feedback). Non-numeric (string concat etc.)
+          // uses the generic op directly: attaching a string-concat stub would
+          // invoke the native MacroAssembler, which traps in this build.
+          if (v0.isNumber() && v1.isNumber()) {
+            goto generic_binary;
+          }
           MutableHandleValue lhs = SPHANDLEMUT(1);
           MutableHandleValue rhs = SPHANDLEMUT(0);
           MutableHandleValue result = SPHANDLEMUT(1);
@@ -6454,7 +6768,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int64_t lhs = v1.toInt32();
             int64_t rhs = v0.toInt32();
             int64_t result = lhs - rhs;
@@ -6465,7 +6779,7 @@ PBIResult PortableBaselineInterpret(
               END_OP(Sub);
             }
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6474,18 +6788,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Add);
           }
 
-          MutableHandleValue lhs = SPHANDLEMUT(1);
-          MutableHandleValue rhs = SPHANDLEMUT(0);
-          MutableHandleValue result = SPHANDLEMUT(1);
-          {
-            PUSH_EXIT_FRAME();
-            if (!SubOperation(cx, lhs, rhs, result)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPOP();
-          NEXT_IC();
-          END_OP(Sub);
+          goto generic_binary;
         }
         goto generic_binary;
       }
@@ -6494,7 +6797,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int64_t lhs = v1.toInt32();
             int64_t rhs = v0.toInt32();
             int64_t product = lhs * rhs;
@@ -6507,7 +6810,7 @@ PBIResult PortableBaselineInterpret(
               END_OP(Mul);
             }
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6516,18 +6819,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Mul);
           }
 
-          MutableHandleValue lhs = SPHANDLEMUT(1);
-          MutableHandleValue rhs = SPHANDLEMUT(0);
-          MutableHandleValue result = SPHANDLEMUT(1);
-          {
-            PUSH_EXIT_FRAME();
-            if (!MulOperation(cx, lhs, rhs, result)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPOP();
-          NEXT_IC();
-          END_OP(Mul);
+          goto generic_binary;
         }
         goto generic_binary;
       }
@@ -6535,7 +6827,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6544,18 +6836,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Div);
           }
 
-          MutableHandleValue lhs = SPHANDLEMUT(1);
-          MutableHandleValue rhs = SPHANDLEMUT(0);
-          MutableHandleValue result = SPHANDLEMUT(1);
-          {
-            PUSH_EXIT_FRAME();
-            if (!DivOperation(cx, lhs, rhs, result)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPOP();
-          NEXT_IC();
-          END_OP(Div);
+          goto generic_binary;
         }
         goto generic_binary;
       }
@@ -6563,7 +6844,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int64_t lhs = v1.toInt32();
             int64_t rhs = v0.toInt32();
             if (lhs > 0 && rhs > 0) {
@@ -6574,7 +6855,7 @@ PBIResult PortableBaselineInterpret(
               END_OP(Mod);
             }
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6583,18 +6864,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Mod);
           }
 
-          MutableHandleValue lhs = SPHANDLEMUT(1);
-          MutableHandleValue rhs = SPHANDLEMUT(0);
-          MutableHandleValue result = SPHANDLEMUT(1);
-          {
-            PUSH_EXIT_FRAME();
-            if (!ModOperation(cx, lhs, rhs, result)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPOP();
-          NEXT_IC();
-          END_OP(Mod);
+          goto generic_binary;
         }
         goto generic_binary;
       }
@@ -6602,7 +6872,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             VIRTPOP();
@@ -6611,18 +6881,7 @@ PBIResult PortableBaselineInterpret(
             END_OP(Pow);
           }
 
-          MutableHandleValue lhs = SPHANDLEMUT(1);
-          MutableHandleValue rhs = SPHANDLEMUT(0);
-          MutableHandleValue result = SPHANDLEMUT(1);
-          {
-            PUSH_EXIT_FRAME();
-            if (!PowOperation(cx, lhs, rhs, result)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPOP();
-          NEXT_IC();
-          END_OP(Pow);
+          goto generic_binary;
         }
         goto generic_binary;
       }
@@ -6630,7 +6889,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int32_t lhs = v1.toInt32();
             int32_t rhs = v0.toInt32();
             VIRTPOP();
@@ -6645,7 +6904,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int32_t lhs = v1.toInt32();
             int32_t rhs = v0.toInt32();
             VIRTPOP();
@@ -6660,7 +6919,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int32_t lhs = v1.toInt32();
             int32_t rhs = v0.toInt32();
             VIRTPOP();
@@ -6675,7 +6934,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             // Unsigned to avoid undefined behavior on left-shift overflow
             // (see comment in BitLshOperation in Interpreter.cpp).
             uint32_t lhs = uint32_t(v1.toInt32());
@@ -6693,7 +6952,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             int32_t lhs = v1.toInt32();
             int32_t rhs = v0.toInt32();
             VIRTPOP();
@@ -6709,7 +6968,7 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             uint32_t lhs = uint32_t(v1.toInt32());
             int32_t rhs = v0.toInt32();
             VIRTPOP();
@@ -6753,14 +7012,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v0.toInt32() == v1.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Eq);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs == rhs;
@@ -6769,7 +7028,7 @@ PBIResult PortableBaselineInterpret(
             NEXT_IC();
             END_OP(Eq);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             bool result = v0.toNumber() == v1.toNumber();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
@@ -6784,14 +7043,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v0.toInt32() != v1.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Ne);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs != rhs;
@@ -6800,7 +7059,7 @@ PBIResult PortableBaselineInterpret(
             NEXT_IC();
             END_OP(Ne);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             bool result = v0.toNumber() != v1.toNumber();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
@@ -6815,14 +7074,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v1.toInt32() < v0.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Lt);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs < rhs;
@@ -6841,14 +7100,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v1.toInt32() <= v0.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Le);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs <= rhs;
@@ -6867,14 +7126,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v1.toInt32() > v0.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Gt);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs > rhs;
@@ -6893,14 +7152,14 @@ PBIResult PortableBaselineInterpret(
         if (HybridICs) {
           Value v0 = VIRTSP(0).asValue();
           Value v1 = VIRTSP(1).asValue();
-          if (v0.isInt32() && v1.isInt32()) {
+          if (v0.isInt32() && v1.isInt32() && WJ_ICWARM(icEntry)) {
             bool result = v1.toInt32() >= v0.toInt32();
             VIRTPOP();
             VIRTSPWRITE(0, StackVal(BooleanValue(result)));
             NEXT_IC();
             END_OP(Ge);
           }
-          if (v0.isNumber() && v1.isNumber()) {
+          if (v0.isNumber() && v1.isNumber() && WJ_DBL_INLINE_OK(icEntry)) {
             double lhs = v1.toNumber();
             double rhs = v0.toNumber();
             bool result = lhs >= rhs;
@@ -7795,6 +8054,37 @@ PBIResult PortableBaselineInterpret(
               break;
             }
 
+#if defined(__EMSCRIPTEN__)
+            // JS->wasm JIT: count this call; once the callee is hot and has been
+            // lowered to wasm, miss the fast path so the call routes through the
+            // IC (CallScriptedFunction), where the host-JITed wasm version runs.
+            // Threshold lowered 100->10: a hot OUTER-LOOP function (e.g. richards
+            // Scheduler.schedule) is only CALLED a few times -- it loops internally --
+            // so a high call-count gate never observes it, leaving the hottest function
+            // in the interpreter while its frequently-called callees get compiled.
+            if (!constructing && calleeScript->getWarmUpCount() >= 10) {
+              int wjpc = js::wasm::WasmJitPreCall(calleeScript.get());
+              bool wjRouted = false;
+              if (wjpc == 1) {
+                wjRouted = js::wasm::WasmJitObserveCall(calleeScript.get());
+              } else if (wjpc == 2) {
+                // A synchronous compile may run (allocates -> can GC): establish
+                // a covering exit frame first so a GC traces the live PBL frames
+                // (task #60 -- with no frame, exitFP is null and they'd be missed).
+                frame->interpreterPC() = pc;
+                SYNCSP();
+                VMFrame wjvm(ctx.frameMgr, ctx.stack, sp);
+                if (wjvm.success()) {
+                  wjRouted = js::wasm::WasmJitObserveCall(calleeScript.get());
+                }
+              }
+              if (wjRouted) {
+                TRACE_PRINTF("missed fastpath: routed to wasm-jit via IC\n");
+                break;
+              }
+            }
+#endif
+
             // Fast-path: function, interpreted, has JitScript, same realm, no
             // argument underflow.
 
@@ -8253,6 +8543,13 @@ PBIResult PortableBaselineInterpret(
             GOTO_ERROR();
           }
         }
+#endif
+#if defined(__EMSCRIPTEN__)
+        // JS->wasm JIT: count loop back-edges toward warm-up so a hot OUTER-LOOP
+        // function (e.g. richards Scheduler.schedule, called few times but looping
+        // heavily) accumulates warm-up and gets observed for compilation -- otherwise a
+        // call-count-only gate leaves the hottest function stuck in the interpreter.
+        frame->script()->incWarmUpCounter();
 #endif
         COUNT_COVERAGE_PC(pc);
         END_OP(LoopHead);
@@ -9096,6 +9393,18 @@ error:
       PUSH_EXIT_FRAME();
       HandleException(&rfe);
     }
+    // Save the in-flight exception: if the catch target lies BEYOND this PBI
+    // activation (cross-wasm-boundary unwind), the cross-activation return
+    // below RE-RAISES it so every boundary (interp or PBL) propagates a real
+    // pending exception and re-resolves the catch in its own activation.
+    if (rfe.kind == ExceptionResumeKind::Catch ||
+        rfe.kind == ExceptionResumeKind::Finally) {
+      gPBLUnwindExc = rfe.exception;
+      gPBLUnwindExcStack = rfe.exceptionStack;
+      gPBLUnwindHaveExc = true;
+    } else {
+      gPBLUnwindHaveExc = false;
+    }
 
     switch (rfe.kind) {
       case ExceptionResumeKind::EntryFrame:
@@ -9170,6 +9479,14 @@ unwind:
   if (reinterpret_cast<uintptr_t>(ctx.stack.unwindingFP) >
       reinterpret_cast<uintptr_t>(entryFrame) + BaselineFrame::Size()) {
     TRACE_PRINTF(" -> returning\n");
+    // Cross-activation: re-raise so callers across the wasm boundary see a
+    // real pending exception (see gPBLUnwindHaveExc).
+    if (gPBLUnwindHaveExc) {
+      JSContext* rcx = ctx.frameMgr.cxForLocalUseOnly();
+      JS::RootedValue rexc(rcx, gPBLUnwindExc);
+      rcx->setPendingException(rexc, js::ShouldCaptureStack::Maybe);
+      gPBLUnwindHaveExc = false;
+    }
     return PBIResult::Unwind;
   }
   sp = ctx.stack.unwindingSP;
@@ -9186,6 +9503,12 @@ unwind_error:
                entryFrame);
   if (reinterpret_cast<uintptr_t>(ctx.stack.unwindingFP) >
       reinterpret_cast<uintptr_t>(entryFrame) + BaselineFrame::Size()) {
+    if (gPBLUnwindHaveExc) {
+      JSContext* rcx = ctx.frameMgr.cxForLocalUseOnly();
+      JS::RootedValue rexc(rcx, gPBLUnwindExc);
+      rcx->setPendingException(rexc, js::ShouldCaptureStack::Maybe);
+      gPBLUnwindHaveExc = false;
+    }
     return PBIResult::UnwindError;
   }
   if (reinterpret_cast<uintptr_t>(ctx.stack.unwindingFP) ==
@@ -9324,6 +9647,201 @@ bool PortableBaselineTrampoline(JSContext* cx, size_t argc, Value* argv,
   return true;
 }
 
+#if defined(__EMSCRIPTEN__)
+// JS->wasm JIT Phase F: finish a partially-executed Mode VS function in the interpreter.
+// A fresh PBL activation (modeled on PortableBaselineTrampoline) entered at `pcOff` instead
+// of pc 0, with the fixed-slot locals seeded from `osrLocals` (the values the wasm left in
+// its frame -- entering mid-body skips the prologue that would init them). `pcOff` must be a
+// JumpTarget/LoopHead (the first op resyncs the IC-entry pointer). `args`/`thisBits` are the
+// original call inputs (resume is only used for no-SetArg bodies, so they are still valid).
+// Returns false + leaves an exception pending on error.
+bool WasmJitResumeViaPBL(JSContext* cx, JSScript* script, uint64_t thisBits,
+                         const Value* args, uint32_t argc, JSObject* envChain,
+                         const uint64_t* osrLocals, uint32_t nLocals,
+                         uint32_t pcOff, uint64_t* retBits,
+                         const uint64_t* osrStack, uint32_t osrStackDepth,
+                         JSObject* enclosingEnv, bool keepFrameEnv,
+                         bool resumeInError, JSFunction* runtimeCallee) {
+  // The RUNTIME callee (the actual closure instance) when the deopt spilled it;
+  // the canonical script->function() is WRONG for closures sharing a script --
+  // JSOp::Callee in the resumed frame would push a function whose environment()
+  // is null/foreign (acorn-walk NFE self-recursion corruption).
+  if (resumeInError && gPBLUnwinding) {
+    // An active cross-boundary unwind is passing through this frame: its
+    // in-try deopt must not run HandleException (nothing pending) -- keep
+    // propagating until the outer PBI activation picks the unwind up.
+    return false;
+  }
+  JSFunction* fun = runtimeCallee ? runtimeCallee : script->function();
+  if (!fun) return false;
+  // ENTRY-resume env fix: a deopt at the function's first bytecode (pcOff==0)
+  // resumes BEFORE the prologue builds the frame's own scope, so the initial
+  // environmentChain must be the callee closure's own environment() (its
+  // enclosing scope). The separately-spilled gWJResumeEnvPtr can be a FOREIGN
+  // closure's env when several closures SHARE a script (recast
+  // fixFaultyLocations: the upvar `fixForLoopHead` at enclosing-env slot 11 was
+  // read from the wrong closure's env -> a raw-unboxed value -> "5e-324 is not a
+  // function" in lebab). Use the runtime callee's env and let PBL's prologue
+  // rebuild the frame scope from it. Opt-in GECKO_WJ_ENTRYENVFIX while validating.
+  // The entry prologue (keepEnv==false path) sets the frame env to enclosingEnv
+  // (gPBLResumeEnclosingEnv) then rebuilds the own CallObject via
+  // InitFunctionEnvironmentObjects. Point enclosingEnv at the RUNTIME callee's
+  // environment (correct for a shared-script closure) and force the rebuild.
+  // DEFAULT-ON (2026-07-03): validated node (octane 11/11, typescript, acorn) +
+  // browser (2 correctness sweeps ALL PASS + entry-deopt A/B == PBL). Corrects a
+  // silent wrong-upvar bug: an entry (pc==0) deopt of a CallObject-owning fn kept
+  // the enclosing env as the frame env and skipped the prologue's CallObject
+  // creation, so GetAliasedVar upvar reads were one scope too high.
+  constexpr int entryEnvFix = 1;  // entry-resume env fix is permanent
+  {
+    static int envDbg = getenv("GECKO_WJ_ENTRYENVDBG") ? 1 : 0;
+    static int dbgLine = getenv("GECKO_WJ_ENTRYENVDBG") ? atoi(getenv("GECKO_WJ_ENTRYENVDBG")) : 0;
+    if (envDbg && pcOff == 0 && (dbgLine <= 1 || uint32_t(script->lineno()) == uint32_t(dbgLine))) {
+      static uint64_t n = 0;
+      if (n++ < 30)
+        fprintf(stderr,
+                "[wj-entryenv] %s:%u rtCallee=%p rtCalleeInterp=%d rtCalleeEnv=%p "
+                "sfEnv=%p spilledEnv=%p enclosing=%p keep=%d\n",
+                script->filename() ? script->filename() : "?",
+                unsigned(script->lineno()), (void*)runtimeCallee,
+                runtimeCallee ? int(runtimeCallee->isInterpreted()) : -1,
+                runtimeCallee && runtimeCallee->isInterpreted() ? (void*)runtimeCallee->environment() : nullptr,
+                script->function() ? (void*)script->function()->environment() : (void*)0x1,
+                (void*)envChain, (void*)enclosingEnv, int(keepFrameEnv));
+    }
+  }
+  // A pc==0 (function-entry) deopt resumes BEFORE the prologue creates the
+  // function's own CallObject. keepFrameEnv==true would keep the ENCLOSING env as
+  // the frame env and skip InitFunctionEnvironmentObjects, so upvar loads
+  // (JSOp::GetAliasedVar hops=1) read one scope too high -> garbage callee
+  // ("5e-324 is not a function" at recast fixFaultyLocations -> fixForLoopHead in
+  // lebab). Force the rebuild for functions that own environment objects, using
+  // the runtime callee's environment as the enclosing scope. Restricted to
+  // needsFunctionEnvironmentObjects so env-less functions (whose keep==true entry
+  // resume is already correct) are untouched.
+  if (entryEnvFix && pcOff == 0 && fun->isInterpreted() &&
+      fun->needsFunctionEnvironmentObjects() && fun->environment()) {
+    enclosingEnv = fun->environment();
+    keepFrameEnv = false;
+  }
+  // Enter the function's realm: the resumed frame's realm must equal cx->realm() (the normal
+  // call machinery does this; our direct re-entry must too, else the frame realm-check in
+  // exception unwinding / DebugEpilogue asserts). Required when reached from js::Interpret.
+  js::AutoRealm ar(cx, fun);
+  // The PBL frames pushed below must live under a JitActivation (GC's TraceActivations walks
+  // them via the jit exit-FP chain; the PBL call sites assume cx->activation()->asJit()).
+  // When resume is reached via the PBL path the enclosing JitActivation already exists; when
+  // reached via the js::Interpret -> WasmJitRunCall shortcut (an InterpreterActivation), there
+  // is none -> a nursery GC mid-resume mis-traces the interpreter frame (splay crash). Push a
+  // JitActivation here iff we are not already in one.
+  // A deopt reached via a FAST wasm->wasm call_indirect is already under a
+  // JitActivation (from the original entry), but the caller/callee wasm frames sit
+  // BETWEEN that activation's exit-FP and the BaselineFrame we push here -- so
+  // reusing it makes a minor GC's TraceJitFrames walk a tangled chain into the wasm
+  // frames and hit a bad value (deltablue AB_ALL crash). Pushing a FRESH activation
+  // makes this deopt frame the clean bottom of a new activation (matching its
+  // CppToJSJit descriptor): TraceJitFrames traces it and stops at the C++ boundary.
+  // GECKO_WJ_REUSEACT reverts to the old reuse-if-present behavior.
+  static int reuseAct = getenv("GECKO_WJ_REUSEACT") ? 1 : 0;
+  mozilla::Maybe<js::jit::JitActivation> jitAct;
+  if (!reuseAct || !cx->activation() || !cx->activation()->isJit()) {
+    jitAct.emplace(cx);
+  }
+  // PBL needs IC entries (jitScript). It was pre-created at compile time (WJCompile) in a
+  // clean context -- creating it HERE (nested inside a wasm call) corrupted the IC LifoAlloc.
+  // AutoKeepJitScripts must outlive the whole PBL run below (PBL uses frame->icScript()).
+  js::jit::AutoKeepJitScripts keep(cx);
+  if (!script->hasJitScript()) {
+    return false;
+  }
+  State state(cx);
+  Stack stack(cx->portableBaselineStack());
+  StackVal* sp = stack.top;
+  CalleeToken calleeToken = CalleeToToken(fun, /*constructing=*/false);
+  size_t numFormals = fun->nargs();
+  size_t numActuals = std::max<size_t>(argc, numFormals);
+  size_t numUndefs = numActuals - argc;
+  for (size_t i = 0; i < numUndefs; i++) PUSH(StackVal(UndefinedValue()));
+  for (size_t i = 0; i < argc; i++) PUSH(StackVal(args[argc - 1 - i]));  // argN..arg1
+  PUSH(StackVal(Value::fromRawBits(thisBits)));                         // `this` (argv[-1])
+  PUSHNATIVE(StackValNative(calleeToken));
+  PUSHNATIVE(
+      StackValNative(MakeFrameDescriptorForJitCall(FrameType::CppToJSJit, argc)));
+  jsbytecode* pc = script->code() + pcOff;
+  ImmutableScriptData* isd = script->immutableScriptData();
+  Value result;
+  {
+    static int rtraceN = getenv("GECKO_WJ_RESUMETRACE")
+                             ? atoi(getenv("GECKO_WJ_RESUMETRACE")) : 0;
+    static int rtraceArmed = 0;
+    if (rtraceN && !rtraceArmed) {
+      rtraceArmed = 1;
+      gPBLWJResumeTraceN = rtraceN;
+      fprintf(stderr, "[wj-rtrace] === resume %s:%u pcOff=%u ===\n",
+              script->filename() ? script->filename() : "?",
+              unsigned(script->lineno()), pcOff);
+    }
+  }
+  gPBLResumeEnclosingEnv = enclosingEnv;
+  gPBLResumeKeepEnv = keepFrameEnv;
+  gPBLResumeInError = resumeInError;
+  PBIResult ret = PortableBaselineInterpret<false, kHybridICsInterp>(
+      cx, state, stack, sp, envChain, &result, pc, isd, nullptr, nullptr,
+      nullptr, PBIResult::Ok, osrLocals, nLocals, osrStack, osrStackDepth);
+  // Cross-boundary unwind: the resumed code threw and HandleException resolved
+  // the catch to a frame in an OUTER PBI activation (target already prepared
+  // in the shared portable stack; pending exception consumed). Carry the
+  // unwind target across the wasm frames (see gPBLUnwinding).
+  if ((ret == PBIResult::Unwind || ret == PBIResult::UnwindError) &&
+      !JS_IsExceptionPending(cx)) {
+    gPBLUnwinding = true;
+    gPBLUnwindFP = stack.unwindingFP;
+    gPBLUnwindSP = stack.unwindingSP;
+  }
+  // GECKO_WJ_DEPTHDBG: a resume erroring WITHOUT a pending exception is the
+  // silent-failure class -- identify the PBIResult + frame.
+  static int resDbg = getenv("GECKO_WJ_DEPTHDBG") ? 1 : 0;
+  if (resDbg && ret != PBIResult::Ok && !JS_IsExceptionPending(cx)) {
+    fprintf(stderr, "[wj-pbi-noexc] ret=%d %s:%u pcOff=%u\n", int(ret),
+            script->filename() ? script->filename() : "?",
+            unsigned(script->lineno()), pcOff);
+  }
+  gPBLResumeEnclosingEnv = nullptr;
+  gPBLResumeKeepEnv = false;
+  static int resumeResDbg = getenv("GECKO_WJ_RESUMERESDBG") ? 1 : 0;
+  if (resumeResDbg) {
+    fprintf(stderr, "[wj-resume-res] %s:%u pcOff=%u ret=%d result=%s/%g\n",
+            script->filename() ? script->filename() : "?",
+            unsigned(script->lineno()), pcOff, int(ret),
+            result.isUndefined() ? "undef"
+            : result.isInt32() ? "i32"
+            : result.isDouble() ? "dbl"
+            : result.isObject() ? "obj" : "other",
+            result.isNumber() ? result.toNumber() : -1.0);
+    static int dumped = 0;
+    const char* wantLnEnv = getenv("GECKO_WJ_DUMPLINE");
+    uint32_t wantLn = wantLnEnv ? uint32_t(atoi(wantLnEnv)) : 0;
+    if (!dumped && (wantLn == 0 || script->lineno() == wantLn)) {
+      dumped = 1;
+      jsbytecode* p = script->code();
+      jsbytecode* e = script->codeEnd();
+      fprintf(stderr, "[wj-bytecode] %s:%u (resume pcOff=%u):\n",
+              script->filename() ? script->filename() : "?",
+              unsigned(script->lineno()), pcOff);
+      while (p < e) {
+        uint32_t off = uint32_t(p - script->code());
+        fprintf(stderr, "  %u: %s%s\n", off, js::CodeName(JSOp(*p)),
+                off == pcOff ? "   <== RESUME HERE" : "");
+        p += js::GetBytecodeLength(p);
+      }
+    }
+  }
+  if (ret == PBIResult::Error || ret == PBIResult::UnwindError) return false;
+  *retBits = result.asRawBits();
+  return true;
+}
+#endif
+
 MethodStatus CanEnterPortableBaselineInterpreter(JSContext* cx,
                                                  RunState& state) {
   if (!JitOptions.portableBaselineInterpreter) {
@@ -9352,7 +9870,14 @@ MethodStatus CanEnterPortableBaselineInterpreter(JSContext* cx,
       return MethodStatus::Method_CantCompile;
     }
   }
-  if (state.script()->getWarmUpCount() <=
+  // `<` not `<=` so a hot function tiers up to PBL one invocation sooner (marginal).
+  // NOTE (measured): do NOT chase the ~13% of JS self-time spent in js::Interpret by
+  // setting portableBaselineInterpreterWarmUpThreshold to 0 to force first-call PBL.
+  // That work is COLD / once-called code (e.g. a top-level loop body), and PBL is
+  // *slower* than the plain C++ interpreter for it (per-script JitScript + IC setup
+  // isn't amortized): forcing threshold 0 regressed a JS microbench 5321 -> 5956 ms.
+  // The default threshold (10) is correctly tuned; js::Interpret here is the fast tier.
+  if (state.script()->getWarmUpCount() <
       JitOptions.portableBaselineInterpreterWarmUpThreshold) {
     return MethodStatus::Method_Skipped;
   }

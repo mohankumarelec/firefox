@@ -92,7 +92,7 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
     ]
     DEFINES["WIN32"] = True
 
-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
+if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "headless"):
     EXPORTS.mozilla.gfx += [
         "UnscaledFontFreeType.h",
     ]
@@ -106,7 +106,7 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
         "ScaledFontFontconfig.cpp",
     ]
 
-if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "headless"):
     SOURCES += [
         "ScaledFontFreeType.cpp",
     ]
@@ -116,8 +116,11 @@ EXPORTS.mozilla.gfx += [
     "HelpersSkia.h",
 ]
 
-# Are we targeting x86 or x64?  If so, build SSE2 files.
-if CONFIG["INTEL_ARCHITECTURE"]:
+# x86/x64 natively, or wasm via emscripten's SSE/AVX -> wasm-SIMD shim headers (engine
+# built with -msimd128; SSEn_FLAGS add -msseN). AVX2 files are built too (they compile
+# under the shim and Swizzle.cpp's AVX2 dispatch is under USE_SSE2, so the symbols must
+# exist) but stay dead at runtime since supports_avx2() is false on wasm.
+if CONFIG["INTEL_ARCHITECTURE"] or CONFIG["OS_TARGET"] == "EMSCRIPTEN":
     SOURCES += [
         "ConvolutionFilterAVX2.cpp",
         "ConvolutionFilterSSE2.cpp",
@@ -198,7 +201,7 @@ FINAL_LIBRARY = "xul"
 for var in ("USE_CAIRO", "MOZ2D_HAS_MOZ_CAIRO"):
     DEFINES[var] = True
 
-if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk"):
+if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("android", "gtk", "headless"):
     DEFINES["MOZ_ENABLE_FREETYPE"] = True
 
 COMPILE_FLAGS["WARNINGS_CXXFLAGS"] += ["-Werror=switch"]

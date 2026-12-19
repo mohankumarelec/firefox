@@ -15,9 +15,13 @@
 #include "mozilla/TextComposition.h"
 #include "mozilla/TextEventDispatcher.h"
 #include "mozilla/TextEvents.h"
+#include "mozilla/WritingModes.h"
 #include "PuppetWidget.h"
 #include "nsContentUtils.h"
 #include "imgIContainer.h"
+#if defined(__EMSCRIPTEN__)
+#  include "HeadlessKeyBindings.h"
+#endif
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -292,6 +296,17 @@ nsIWidget::ContentAndAPZEventStatus PuppetWidget::DispatchInputEvent(
     return status;
   }
 
+#if defined(__EMSCRIPTEN__)
+  // Single-process wasm: APZ is wired LOCALLY on this widget (mAPZC, via the
+  // in-process compositor) and there is no mBrowserChild to forward input to.
+  // Use the base-class APZ routing (mAPZC->InputBridge()->ReceiveInputEvent +
+  // ProcessUntransformedAPZEvent) instead of the remote SendDispatch* path below,
+  // which would otherwise drop the event here (mBrowserChild is null).
+  if (mAPZC && !mBrowserChild) {
+    return nsIWidget::DispatchInputEvent(aEvent);
+  }
+#endif
+
   if (!mBrowserChild) {
     return status;
   }
@@ -489,6 +504,17 @@ void PuppetWidget::UpdateZoomConstraints(
 }
 
 bool PuppetWidget::AsyncPanZoomEnabled() const {
+#if defined(__EMSCRIPTEN__)
+  // Single-process wasm: the in-process compositor (GetWindowRenderer ->
+  // CreateCompositor) wires an APZCTreeManager directly on this widget (mAPZC),
+  // so report APZ enabled when it is present. mBrowserChild is null here, so the
+  // default IPC-based check below would otherwise always return false -- which
+  // also suppresses WebRenderLayerManager sending scroll data (no hit-testing
+  // tree for APZ) and routes wheel input around APZ.
+  if (mAPZC) {
+    return true;
+  }
+#endif
   return mBrowserChild && mBrowserChild->AsyncPanZoomEnabled();
 }
 
@@ -500,16 +526,59 @@ bool PuppetWidget::GetEditCommands(NativeKeyBindingsType aType,
   if (NS_WARN_IF(!nsIWidget::GetEditCommands(aType, aEvent, aCommands))) {
     return false;
   }
+#if defined(__EMSCRIPTEN__)
+  // Single-process wasm build: there is no separate parent process to service
+  // SendRequestNativeKeyBindings, and the loopback "parent" widget carries no
+  // native key bindings. Resolve edit commands locally via the portable
+  // headless bindings (the same source HeadlessWidget uses) so editor
+  // shortcuts -- Ctrl+A (SelectAll), Ctrl+C/X/V, Ctrl+Z -- work in content
+  // text controls instead of dead-ending in an IPC round trip.
+  Maybe<WritingMode> writingMode;
+  if (aEvent.NeedsToRemapNavigationKey()) {
+    if (RefPtr<TextEventDispatcher> dispatcher = GetTextEventDispatcher()) {
+      writingMode = dispatcher->MaybeQueryWritingModeAtSelection();
+    }
+  }
+  HeadlessKeyBindings& bindings = HeadlessKeyBindings::GetInstance();
+  bindings.GetEditCommands(aType, aEvent, writingMode, aCommands);
+  return true;
+#else
   if (NS_WARN_IF(!mBrowserChild)) {
     return false;
   }
   mBrowserChild->RequestEditCommands(aType, aEvent, aCommands);
   return true;
+#endif
 }
 
 WindowRenderer* PuppetWidget::GetWindowRenderer() {
   if (!mWindowRenderer) {
     if (XRE_IsParentProcess()) {
+#if defined(__EMSCRIPTEN__)
+      // Single-process wasm build: the windowless browser's PuppetWidget is the
+      // only top-level paint target. Create an IN-PROCESS WebRender compositor
+      // (GPU process is disabled, so CreateCompositorSession picks the in-process
+      // path) so we composite on the GPU and present directly to the page
+      // <canvas>, instead of the software fallback renderer. The in-process
+      // session provides its own CompositorBridgeChild, so the concern below
+      // (no CompositorBridgeChild) does not apply here.
+      //
+      // Only do this in GPU mode (GECKO_GPU): the in-process compositor's parent
+      // side runs on the WebRender RenderThread, which is started only in GPU
+      // mode. Without it, CreateCompositor()'s WebRenderBridgeChild::
+      // SendEnsureConnected sync IPC never gets a reply and hangs the caller
+      // forever -- which is exactly what happens in the headless DOM-mirror and
+      // software-paint modes, where any refresh-driver paint (e.g. triggered by a
+      // content click handler) would otherwise deadlock the engine. Those modes
+      // paint explicitly (RenderDocument) or not at all, so the software fallback
+      // renderer (in-process, no IPC) is correct for them.
+      if (getenv("GECKO_GPU") && ShouldUseOffMainThreadCompositing()) {
+        CreateCompositor();
+        if (mWindowRenderer) {
+          return mWindowRenderer;
+        }
+      }
+#endif
       // On the parent process there is no CompositorBridgeChild which confuses
       // some layers code, so we use basic layers instead. Note that we create
       mWindowRenderer = CreateFallbackRenderer();
