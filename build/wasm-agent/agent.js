@@ -25,7 +25,12 @@ const gecko = new Gecko({
 try {
   await gecko.init();
   status.textContent = 'Initializing viewport…';
-  await gecko.load('data:text/html,<!doctype html><title>Agent browser</title>');
+  const startupUrl = new URLSearchParams(location.search).get('url');
+  if (startupUrl) {
+    await navigate(startupUrl);
+  } else {
+    await gecko.load('data:text/html,<!doctype html><title>Agent browser</title>');
+  }
   performance.measure('agent-browser-startup', { start: startup });
   status.hidden = true;
 } catch (error) {
